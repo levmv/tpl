@@ -71,17 +71,44 @@ func (w *Writer) Attr[S ~string | ~[]byte](s S) {
 	w.HTML(s)
 }
 
-// URLAttr validates the scheme of a complete URL s and escapes it for a quoted
-// HTML attribute value. Unsafe schemes are replaced with "#ZgotmplZ".
+// URLAttr validates the scheme of a complete URL s, normalizes spaces,
+// control bytes, non-ASCII bytes, and other unsafe characters (preserving
+// valid %XX escapes and using lowercase %xx for newly encoded bytes), and
+// escapes it for a quoted HTML attribute value. Leading ASCII whitespace and
+// control bytes are trimmed before scheme validation and output. Unsafe
+// schemes are replaced with "#ZgotmplZ".
 func (w *Writer) URLAttr[S ~string | ~[]byte](s S) {
 	if w.err != nil {
 		return
 	}
+	s = trimLeadingASCIIControlAndSpace(s)
 	if !safeURL(s) {
 		w.Raw(zgotmplZ)
 		return
 	}
-	w.Attr(s)
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if urlAttrSafe[c] {
+			continue
+		}
+		if c == '%' && i+2 < len(s) && isHexByte(s[i+1]) && isHexByte(s[i+2]) {
+			i += 2
+			continue
+		}
+		if start < i {
+			w.Raw(s[start:i])
+		}
+		if c == '&' {
+			w.Raw("&amp;")
+		} else {
+			w.writeHexEscapeLower(c)
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		w.Raw(s[start:])
+	}
 }
 
 // SrcSetURL validates a single URL candidate inside a srcset attribute before
@@ -180,7 +207,6 @@ func (w *Writer) URLFrag[S ~string | ~[]byte](s S) {
 }
 
 func safeURL[S ~string | ~[]byte](s S) bool {
-	s = trimASCIIControlAndSpace(s)
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
 		case '/', '?', '#':
@@ -204,14 +230,15 @@ func safeSrcSetURL[S ~string | ~[]byte](s S) bool {
 	return safeURL(s)
 }
 
-func trimASCIIControlAndSpace[S ~string | ~[]byte](s S) S {
+func trimLeadingASCIIControlAndSpace[S ~string | ~[]byte](s S) S {
 	for len(s) > 0 && s[0] <= ' ' {
 		s = s[1:]
 	}
-	for len(s) > 0 && s[len(s)-1] <= ' ' {
-		s = s[:len(s)-1]
-	}
 	return s
+}
+
+func isHexByte(c byte) bool {
+	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
 }
 
 func allowedURLScheme[S ~string | ~[]byte](s S) bool {
@@ -238,6 +265,7 @@ func equalASCIIFold[S ~string | ~[]byte](a S, b string) bool {
 }
 
 var (
+	urlAttrSafe  [256]bool
 	urlPathSafe  [256]bool
 	urlQuerySafe [256]bool
 	urlFragSafe  [256]bool
@@ -248,6 +276,13 @@ func init() {
 		b := byte(c)
 		alnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 		unreserved := alnum || b == '-' || b == '_' || b == '.' || b == '~'
+
+		// Matches html/template urlNormalizer safe bytes minus '&' (HTML-escaped
+		// to &amp;) and '%' (handled inline to preserve valid %XX escapes).
+		urlAttrSafe[c] = unreserved ||
+			b == '!' || b == '#' || b == '$' || b == '*' || b == '+' ||
+			b == ',' || b == '/' || b == ':' || b == ';' || b == '=' ||
+			b == '?' || b == '@' || b == '[' || b == ']'
 
 		urlQuerySafe[c] = unreserved
 

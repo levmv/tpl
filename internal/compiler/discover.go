@@ -218,9 +218,6 @@ func parseTemplateFiles(files []templateInput, diags *diagCollector) (map[string
 				if def.FuncDir != "" {
 					diags.add(def, def.FuncPos, 5, "@func directive cannot be used on a layout template", "remove @func from the layout")
 				}
-				if def.LayoutName != "" {
-					diags.add(def, def.LayoutPos, 7, "layout template cannot itself use @layout", "compose shared blocks via {{template}} inside the layout")
-				}
 				def.GoFuncName = "render" + exportedName(name)
 				validateDerivedFuncName(def, diags)
 			} else if def.HasDataDir {
@@ -236,7 +233,9 @@ func parseTemplateFiles(files []templateInput, diags *diagCollector) (map[string
 					diags.add(def, def.FuncPos, 5, "@func directive requires @data directive", "add {{/* @data *YourType */}} or remove @func")
 				}
 				if def.LayoutName != "" {
-					diags.add(def, def.LayoutPos, 7, "@layout directive requires @data directive", "add {{/* @data *YourType */}} or remove @layout")
+					diags.add(def, def.LayoutPos, 7,
+						"@layout in a define block requires @data or @content",
+						"add @data for a page, add @content for a layout, or remove @layout for a fragment")
 				}
 				def.GoFuncName = "render" + exportedName(name)
 				validateDerivedFuncName(def, diags)
@@ -270,9 +269,6 @@ func parseTemplateFiles(files []templateInput, diags *diagCollector) (map[string
 		if rootDef.HasContent {
 			if rootDef.FuncDir != "" {
 				diags.add(rootDef, rootDef.FuncPos, 5, "@func directive cannot be used on a layout template", "remove @func from the layout")
-			}
-			if rootDef.LayoutName != "" {
-				diags.add(rootDef, rootDef.LayoutPos, 7, "layout template cannot itself use @layout", "compose shared blocks via {{template}} inside the layout")
 			}
 			rootDef.GoFuncName = "render" + exportedName(baseName)
 			validateDerivedFuncName(rootDef, diags)

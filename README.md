@@ -8,10 +8,9 @@ In a [benchmark rendering 25 article previews](golden_bench_test.go), `tpl` was 
 
 ## Render a page
 
-Start in an empty directory with **Go 1.27 or newer**. In an existing module, skip `go mod init`.
+Requires Go 1.27 or newer.
 
 ```sh
-go mod init example.com/search
 go get -tool github.com/levmv/tpl/cmd/tplgen
 ```
 
@@ -145,7 +144,7 @@ Then attach the layout at the top of `templates/search.html` with `@layout`:
 
 `Search` now renders the full document. The layout receives `.Base` (omit the argument for a layout with no data, or add `@data` on the layout to fix its type). In the page body, `$` refers to the page and `.` starts there too; only `.` changes inside `range` and `with`.
 
-In HTML, place `@content` in text between tags and keep it outside `range`. Inside `if` or `with`, the page body runs only when that branch runs.
+In HTML, place `@content` in text between tags and keep it outside `range`. Inside `if` or `with`, the page body runs only when that branch runs. To nest a sidebar layout inside `base`, put `{{/* @layout base . */}}` at the top of the sidebar layout.
 
 ## Render an HTTP response
 
@@ -204,7 +203,7 @@ Pass ordinary strings and byte slices as data; the generator chooses escaping fr
 | What you have | How to write it |
 |---|---|
 | A raw path segment, query value, or fragment | `href="/posts/{{.Slug}}"`, `href="/search?q={{.Query}}"`, or `href="/docs#{{.Section}}"`. Pass the unencoded value (no `urlquery` needed). |
-| A complete URL | `href="{{.URL}}"`. Build complete `mailto:` and `tel:` URLs in Go. Unsafe schemes render as `#ZgotmplZ`. |
+| A complete URL | `href="{{.URL}}"`. Spaces and non-ASCII bytes are percent-encoded while valid `%XX` escapes are preserved. Build complete `mailto:` and `tel:` URLs in Go. Unsafe schemes render as `#ZgotmplZ`. |
 | An optional attribute | `<option{{if .Selected}} selected{{end}}>` |
 | A high-resolution image URL | `srcset="{{.RetinaURL}} 2x"`. Keep the descriptor static in the template. An empty or nil URL renders as `#ZgotmplZ`. |
 | Trusted HTML | Use `tpl.HTML`, `tpl.HTMLBytes`, or `html/template.HTML` between tags (never inside attributes or `<textarea>`). These types bypass escaping. |

@@ -305,12 +305,19 @@ func (w *Writer) writeByte(c byte) {
 }
 
 func (w *Writer) writeHexEscape(c byte) {
-	const upperhex = "0123456789ABCDEF"
+	w.writeHexEscapeWith(c, "0123456789ABCDEF")
+}
+
+func (w *Writer) writeHexEscapeLower(c byte) {
+	w.writeHexEscapeWith(c, "0123456789abcdef")
+}
+
+func (w *Writer) writeHexEscapeWith(c byte, hexDigits string) {
 	if w.err != nil {
 		return
 	}
 	if w.w == nil {
-		w.b = append(w.b, '%', upperhex[c>>4], upperhex[c&15])
+		w.b = append(w.b, '%', hexDigits[c>>4], hexDigits[c&15])
 		return
 	}
 	if w.flushAt-len(w.b) < 3 {
@@ -321,13 +328,13 @@ func (w *Writer) writeHexEscape(c byte) {
 		if w.flushAt < 3 {
 			var tmp [3]byte
 			tmp[0] = '%'
-			tmp[1] = upperhex[c>>4]
-			tmp[2] = upperhex[c&15]
+			tmp[1] = hexDigits[c>>4]
+			tmp[2] = hexDigits[c&15]
 			w.Raw(tmp[:])
 			return
 		}
 	}
-	w.b = append(w.b, '%', upperhex[c>>4], upperhex[c&15])
+	w.b = append(w.b, '%', hexDigits[c>>4], hexDigits[c&15])
 }
 
 // Int formats any signed integer in base 10.

@@ -38,11 +38,12 @@ type checker struct {
 	order         []*templateDef
 	diags         *diagCollector
 
-	bindings  map[string]*partialBinding // locked type for every reachable template
-	callSites map[string][]CallSite      // all recorded call sites per template name
-	queue     []*templateDef
-	enqueued  map[string]bool
-	compiled  map[string]*compiledFunc
+	bindings      map[string]*partialBinding // locked type for every reachable template
+	callSites     map[string][]CallSite      // all recorded call sites per template name
+	cyclicLayouts map[string]bool            // templates whose @layout edge closes a cycle
+	queue         []*templateDef
+	enqueued      map[string]bool
+	compiled      map[string]*compiledFunc
 
 	// External packages referenced in generated function signatures.
 	extImports   map[string]string // importPath -> local alias
@@ -89,6 +90,7 @@ func newChecker(lp *loadedPackage, runtimeImport string, byName map[string]*temp
 		diags:         diags,
 		bindings:      make(map[string]*partialBinding),
 		callSites:     make(map[string][]CallSite),
+		cyclicLayouts: make(map[string]bool),
 		enqueued:      make(map[string]bool),
 		compiled:      make(map[string]*compiledFunc),
 		extImports:    make(map[string]string),
@@ -159,6 +161,8 @@ func (c *checker) run() []*compiledFunc {
 		}
 		c.enqueue(def)
 	}
+	c.checkLayoutCycles()
+
 	if entryCount == 0 && len(c.diags.diags) == 0 {
 		c.diags.add(nil, 0, 1, "no entrypoint templates found", "add {{/* @data *YourType */}} to {{define}} blocks or provide a page template file")
 		return nil
@@ -266,6 +270,57 @@ func (c *checker) checkGoNameCollision(def *templateDef) {
 		c.diags.add(def, def.Root.Position(), 1,
 			fmt.Sprintf("generated function %q conflicts with existing declaration in package %s", def.GoFuncName, c.lp.pkgName),
 			hint)
+	}
+}
+
+func (c *checker) checkLayoutCycles() {
+	// 0 = unvisited, 1 = visiting (on current DFS stack), 2 = done.
+	visitState := make(map[string]uint8, len(c.order))
+	var stack []string
+
+	walk := func(start *templateDef) {
+		stack = stack[:0]
+		cur := start
+		for cur != nil {
+			if visitState[cur.Name] != 0 {
+				break
+			}
+			visitState[cur.Name] = 1
+			stack = append(stack, cur.Name)
+			if cur.LayoutName == "" {
+				break
+			}
+			next, exists := c.byName[cur.LayoutName]
+			if !exists || !next.HasContent || next.Mode != cur.Mode {
+				break
+			}
+			if visitState[next.Name] == 1 {
+				idx := slices.Index(stack, next.Name)
+				chain := append(slices.Clone(stack[idx:]), next.Name)
+				c.cyclicLayouts[cur.Name] = true
+				c.diags.add(cur, cur.LayoutPos, 7,
+					fmt.Sprintf("cyclic @layout reference: %s", strings.Join(chain, " -> ")),
+					"remove one of the @layout directives to break the cycle")
+				break
+			}
+			cur = next
+		}
+		for _, name := range stack {
+			visitState[name] = 2
+		}
+	}
+
+	// Start from entrypoints first so cycle chains and closing directives follow
+	// page rendering order, then check any remaining templates.
+	for _, def := range c.order {
+		if def.IsEntry && visitState[def.Name] == 0 {
+			walk(def)
+		}
+	}
+	for _, def := range c.order {
+		if visitState[def.Name] == 0 {
+			walk(def)
+		}
 	}
 }
 
@@ -1261,6 +1316,10 @@ func (fb *funcBuilder) emitRange(n *parse.RangeNode, sc scope) {
 }
 
 func (fb *funcBuilder) emitLayoutWrapper(sc scope) {
+	if fb.c.cyclicLayouts[fb.def.Name] {
+		fb.emitList(fb.def.Root, sc)
+		return
+	}
 	layout, exists := fb.c.byName[fb.def.LayoutName]
 	if !exists {
 		fb.c.diags.add(fb.def, fb.def.LayoutPos, 7,
@@ -1554,7 +1613,7 @@ func (fb *funcBuilder) adaptTargetArg(pos parse.Pos, caretLen int, targetKind st
 	var hint string
 	if bind.fromDataDir {
 		hint = fmt.Sprintf("%s %q declares @data %s; pass a matching field explicitly", targetKind, name, fb.c.displayType(want))
-	} else if !treeUsesData(target.Root) {
+	} else if !templateUsesData(target) {
 		if targetKind == "layout" {
 			hint = fmt.Sprintf("layout %q does not use its data; use {{/* @layout %s */}} without an argument at all call sites",
 				name, formatLayoutNameHint(name))
@@ -3117,6 +3176,22 @@ func argUsesDot(node parse.Node) bool {
 	default:
 		return false
 	}
+}
+
+func templateUsesData(def *templateDef) bool {
+	if treeUsesData(def.Root) {
+		return true
+	}
+	if def.LayoutArg != "" {
+		pipe, err := parseLayoutArgPipe(def.LayoutArg)
+		if err != nil {
+			return true
+		}
+		if pipeUsesDot(pipe) || pipeUsesRoot(pipe) {
+			return true
+		}
+	}
+	return false
 }
 
 func treeUsesData(list *parse.ListNode) bool {

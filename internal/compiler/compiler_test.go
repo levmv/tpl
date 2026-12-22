@@ -3745,16 +3745,60 @@ func TestFreeLayout(t *testing.T) {
 				"part.html": `{{define "part"}}{{/* @layout base . */}}<p>x</p>{{end}}`,
 				"p.html":    `{{/* @data *HomePage */}}{{template "part" .Base}}`,
 			},
-			wantSubs: []string{`@layout directive requires @data directive`},
+			wantSubs: []string{`@layout in a define block requires @data or @content`, `add @content for a layout`},
 		},
 		{
-			name: "nested_layout_on_layout",
+			name: "layout_self_cycle",
 			htmlFiles: map[string]string{
-				"outer.html": `{{define "outer"}}<div>{{/* @content */}}</div>{{end}}`,
-				"inner.html": `{{define "inner"}}{{/* @layout outer . */}}<section>{{/* @content */}}</section>{{end}}`,
-				"p.html":     `{{/* @data *HomePage */}}{{/* @layout inner .Base */}}<p>x</p>`,
+				"base.html": "{{define \"base\"}}\n{{/* @layout base . */}}\n<div>{{/* @content */}}</div>{{end}}",
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base .Base */}}<p>x</p>`,
 			},
-			wantSubs: []string{`layout template cannot itself use @layout`},
+			wantSubs: []string{`base.html:2:6:`, `cyclic @layout reference: base -> base`},
+		},
+		{
+			name: "layout_two_node_cycle",
+			htmlFiles: map[string]string{
+				"a.html": "{{define \"sidebar\"}}\n{{/* @layout page . */}}\n<aside>{{/* @content */}}</aside>{{end}}",
+				"b.html": "{{define \"page\"}}\n{{/* @layout sidebar . */}}\n<main>{{/* @content */}}</main>{{end}}",
+				"p.html": `{{/* @data *HomePage */}}{{/* @layout sidebar .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`b.html:2:6:`, `cyclic @layout reference: sidebar -> page -> sidebar`},
+		},
+		{
+			name: "layout_three_node_cycle",
+			htmlFiles: map[string]string{
+				"a.html": "{{define \"la\"}}\n{{/* @layout lb . */}}\n<div>{{/* @content */}}</div>{{end}}",
+				"b.html": "{{define \"lb\"}}\n{{/* @layout lc . */}}\n<div>{{/* @content */}}</div>{{end}}",
+				"c.html": "{{define \"lc\"}}\n{{/* @layout la . */}}\n<div>{{/* @content */}}</div>{{end}}",
+				"p.html": `{{/* @data *HomePage */}}{{/* @layout la .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`c.html:2:6:`, `cyclic @layout reference: la -> lb -> lc -> la`},
+		},
+		{
+			name: "layout_unreachable_cycle",
+			htmlFiles: map[string]string{
+				"a.html": "{{define \"lx\"}}\n{{/* @layout ly */}}\n<div>{{/* @content */}}</div>{{end}}",
+				"b.html": "{{define \"ly\"}}\n{{/* @layout lx */}}\n<div>{{/* @content */}}</div>{{end}}",
+				"p.html": `{{/* @data *HomePage */}}<p>ok</p>`,
+			},
+			wantSubs: []string{`cyclic @layout reference: lx -> ly -> lx`},
+		},
+		{
+			name: "layout_cycle_without_pages",
+			htmlFiles: map[string]string{
+				"a.html": "{{define \"doc\"}}\n{{/* @layout pg */}}\n<div>{{/* @content */}}</div>{{end}}",
+				"b.html": "{{define \"pg\"}}\n{{/* @layout doc */}}\n<div>{{/* @content */}}</div>{{end}}",
+			},
+			wantSubs: []string{`cyclic @layout reference: doc -> pg -> doc`},
+		},
+		{
+			name: "error_in_nested_outer_layout_attaches_full_chain",
+			htmlFiles: map[string]string{
+				"outer.html": `{{define "outer"}}<p>{{.MissingField}}</p>{{/* @content */}}{{end}}`,
+				"inner.html": "{{define \"inner\"}}\n{{/* @layout outer . */}}\n<section>{{/* @content */}}</section>{{end}}",
+				"p.html":     "{{/* @data *HomePage */}}\n{{/* @layout inner .Base */}}\n<p>a</p>",
+			},
+			wantSubs: []string{`has no field or method MissingField`, `called from`, `inner.html:2`, `p.html:2`},
 		},
 		{
 			name: "func_on_layout",
@@ -3955,6 +3999,243 @@ type Page struct{}
 		if strings.Contains(err.Error(), "@func") || !strings.Contains(err.Error(), "update @layout references") {
 			t.Fatalf("unexpected recv collision error:\n%s", err.Error())
 		}
+	})
+
+	// Nested layouts: 2- and 3-level nesting, file-root nested layout, conditional
+	// skipping of inner layout + page body, recursive partial coexistence, -text
+	// nested layouts, zero allocs with in-loop model, and type-conflict hint checks.
+	t.Run("nested_layouts_e2e", func(t *testing.T) {
+		nestedDir := setupTempModule(t, "example.test/nested_layouts", map[string]string{
+			"views/types.go": `package views
+
+type Views struct {
+	InnerCalls int
+	PageCalls  int
+}
+
+func (v *Views) trackInner() string {
+	v.InnerCalls++
+	return "side"
+}
+
+func (v *Views) trackPage() string {
+	v.PageCalls++
+	return "body"
+}
+
+type DocData struct {
+	Lang  string
+	Title string
+	Show  bool
+}
+
+type PageShell struct {
+	Doc   DocData
+	Brand string
+}
+
+type SidebarPage struct {
+	Shell PageShell
+	Items []string
+}
+
+type Node struct {
+	Name  string
+	Child *Node
+}
+
+type TreePage struct {
+	Shell PageShell
+	Root  *Node
+}
+
+type MailWrap struct {
+	Subject string
+	Tag     string
+}
+
+type MailNote struct {
+	Wrap MailWrap
+	Body string
+}
+
+type AltShell struct {
+	Code int
+}
+`,
+			"views/templates/document.html": `{{define "document" -}}
+{{if .Show}}<!doctype html><html lang="{{.Lang}}"><head><title>{{.Title}}</title></head><body>{{/* @content */}}</body></html>{{else}}offline{{end}}
+{{- end}}`,
+			"views/templates/page.html": `{{define "page" -}}
+{{/* @layout document .Doc */ -}}
+<div class="page" data-brand="{{.Brand}}">{{/* @content */}}</div>
+{{- end}}`,
+			"views/templates/sidebar.html": `{{define "sidebar" -}}
+{{/* @layout page . */ -}}
+<aside>{{trackInner}}</aside><main>{{/* @content */}}</main>
+{{- end}}`,
+			"views/templates/filewrap.html": `{{/* @layout document .Doc */ -}}
+<article>{{/* @content */}}</article>`,
+			"views/templates/home.html": `{{/* @data *SidebarPage */ -}}
+{{/* @layout sidebar .Shell */ -}}
+<h1>{{trackPage}}</h1><ul>{{range .Items}}<li>{{.}}</li>{{end}}</ul>`,
+			"views/templates/tree.html": `{{/* @data *TreePage */ -}}
+{{/* @layout filewrap.html .Shell */ -}}
+{{template "tree-node" .Root -}}
+{{define "tree-node" -}}
+<span>{{.Name}}{{with .Child}}{{template "tree-node" .}}{{end}}</span>
+{{- end}}`,
+			"views/mail/layouts.txt": `{{define "mail-outer" -}}
+Subject: {{.Subject}}
+{{/* @content */}}
+--
+{{- end}}
+{{define "mail-inner" -}}
+{{/* @layout mail-outer . */ -}}
+[{{.Tag}}] {{/* @content */}}
+{{- end}}`,
+			"views/mail/note.txt": `{{/* @data *MailNote */ -}}
+{{/* @layout mail-inner .Wrap */ -}}
+{{.Body}}`,
+		})
+
+		nViews := filepath.Join(nestedDir, "views")
+		if _, err := compiler.Run(compiler.Config{
+			WorkDir:   nViews,
+			Templates: []string{"templates"},
+			Text:      []string{"mail"},
+			Recv:      "v *Views",
+			Out:       "templates_gen.go",
+		}); err != nil {
+			t.Fatalf("compiler.Run nested layouts: %v", err)
+		}
+
+		writeFile(t, filepath.Join(nViews, "nested_test.go"), `package views
+
+import (
+	"testing"
+
+	"github.com/levmv/tpl"
+)
+
+func TestNestedLayoutsRenderAndZeroAllocs(t *testing.T) {
+	v := &Views{}
+	p := SidebarPage{
+		Shell: PageShell{
+			Doc:   DocData{Lang: "en", Title: "Home", Show: true},
+			Brand: "Acme",
+		},
+		Items: []string{"x", "y"},
+	}
+	want := "<!doctype html><html lang=\"en\"><head><title>Home</title></head><body><div class=\"page\" data-brand=\"Acme\"><aside>side</aside><main><h1>body</h1><ul><li>x</li><li>y</li></ul></main></div></body></html>"
+	if got := tpl.RenderString(v.Home, &p); got != want {
+		t.Fatalf("Home:\ngot:  %q\nwant: %q", got, want)
+	}
+	if v.InnerCalls != 1 || v.PageCalls != 1 {
+		t.Fatalf("calls = (%d, %d), want (1, 1)", v.InnerCalls, v.PageCalls)
+	}
+
+	// Skipping @content branch in outer layout skips both inner layout and page body.
+	v.InnerCalls, v.PageCalls = 0, 0
+	pOff := p
+	pOff.Shell.Doc.Show = false
+	if got := tpl.RenderString(v.Home, &pOff); got != "offline" {
+		t.Fatalf("Home offline = %q, want \"offline\"", got)
+	}
+	if v.InnerCalls != 0 || v.PageCalls != 0 {
+		t.Fatalf("skipped branch calls = (%d, %d), want (0, 0)", v.InnerCalls, v.PageCalls)
+	}
+
+	// File-root nested layout + recursive partial still works cleanly.
+	tp := TreePage{
+		Shell: PageShell{Doc: DocData{Lang: "en", Title: "Tree", Show: true}},
+		Root:  &Node{Name: "a", Child: &Node{Name: "b"}},
+	}
+	wantTree := "<!doctype html><html lang=\"en\"><head><title>Tree</title></head><body><article><span>a<span>b</span></span></article></body></html>"
+	if got := tpl.RenderString(v.Tree, &tp); got != wantTree {
+		t.Fatalf("Tree:\ngot:  %q\nwant: %q", got, wantTree)
+	}
+
+	// Nested plain-text layouts.
+	mn := MailNote{Wrap: MailWrap{Subject: "Hi & All", Tag: "INFO"}, Body: "Hello"}
+	if got := tpl.RenderString(v.Note, &mn); got != "Subject: Hi & All\n[INFO] Hello\n--" {
+		t.Fatalf("Note = %q", got)
+	}
+
+	// Zero allocs for 3-level nested layout with page struct built inside loop.
+	tw := tpl.Acquire()
+	defer tw.Release()
+	items := []string{"x", "y"}
+	v.Home(tw, &p)
+	allocs := testing.AllocsPerRun(200, func() {
+		tw.Reset()
+		page := SidebarPage{
+			Shell: PageShell{
+				Doc:   DocData{Lang: "en", Title: "Home", Show: true},
+				Brand: "Acme",
+			},
+			Items: items,
+		}
+		v.Home(tw, &page)
+	})
+	if allocs != 0 {
+		t.Fatalf("3-level nested layout (in-loop model) = %.1f allocs/run, want 0", allocs)
+	}
+}
+`)
+		runGoTest(t, nestedDir)
+
+		// Verify type-conflict hint on nested layout whose body has no '.' or '$',
+		// only its @layout directive passes '.'. Must NOT suggest dropping arg.
+		t.Run("nested_layout_forwarding_dot_keeps_common_field_hint", func(t *testing.T) {
+			sub := filepath.Join(nViews, "fwd_hint")
+			writeFile(t, filepath.Join(sub, "layouts.html"),
+				`{{define "page"}}<p>{{.Brand}}</p>{{/* @content */}}{{end}}`+
+					`{{define "sidebar"}}{{/* @layout page . */}}<aside>{{/* @content */}}</aside>{{end}}`)
+			writeFile(t, filepath.Join(sub, "a.html"), `{{/* @data *SidebarPage */}}{{/* @layout sidebar .Shell */}}<p>a</p>`)
+			writeFile(t, filepath.Join(sub, "b.html"), `{{/* @data *AltShell */}}{{/* @layout sidebar . */}}<p>b</p>`)
+			_, err := compiler.Compile(compiler.Config{
+				WorkDir:   nViews,
+				Templates: []string{sub},
+				Recv:      "v *Views",
+				Out:       "templates_gen.go",
+			})
+			if err == nil {
+				t.Fatal("expected type mismatch error, got nil")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, "does not use its data") || strings.Contains(msg, "without an argument") {
+				t.Fatalf("forwarding layout should NOT suggest dropping data:\n%s", msg)
+			}
+			if !strings.Contains(msg, "pass a common field") {
+				t.Fatalf("expected common-field hint, got:\n%s", msg)
+			}
+		})
+
+		// Verify nested layout that truly uses no data (neither in body nor in @layout)
+		// DOES suggest dropping the argument.
+		t.Run("nested_layout_truly_unused_data_suggests_no_arg", func(t *testing.T) {
+			sub := filepath.Join(nViews, "unused_nested_hint")
+			writeFile(t, filepath.Join(sub, "layouts.html"),
+				`{{define "outer"}}<div>{{/* @content */}}</div>{{end}}`+
+					`{{define "inner"}}{{/* @layout outer */}}<section>{{/* @content */}}</section>{{end}}`)
+			writeFile(t, filepath.Join(sub, "a.html"), `{{/* @data *SidebarPage */}}{{/* @layout inner .Shell */}}<p>a</p>`)
+			writeFile(t, filepath.Join(sub, "b.html"), `{{/* @data *AltShell */}}{{/* @layout inner . */}}<p>b</p>`)
+			_, err := compiler.Compile(compiler.Config{
+				WorkDir:   nViews,
+				Templates: []string{sub},
+				Recv:      "v *Views",
+				Out:       "templates_gen.go",
+			})
+			if err == nil {
+				t.Fatal("expected type mismatch error, got nil")
+			}
+			msg := err.Error()
+			want := `layout "inner" does not use its data; use {{/* @layout inner */}} without an argument at all call sites`
+			if !strings.Contains(msg, want) {
+				t.Fatalf("error = %q, want substring %q", msg, want)
+			}
+		})
 	})
 }
 
