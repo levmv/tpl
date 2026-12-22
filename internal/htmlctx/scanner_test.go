@@ -446,3 +446,54 @@ func TestURLAndSrcSetAndSpecialContexts(t *testing.T) {
 		}
 	})
 }
+
+func TestContentMarkerContext(t *testing.T) {
+	valid := []struct {
+		name string
+		tpl  string
+	}{
+		{"top_level_text", `<!doctype html><html><body><main>{{/* @content */}}</main></body></html>`},
+		{"trim_markers", `<main>{{- /* @content */ -}}</main>`},
+		{"inside_if", `<body>{{if .Show}}<main>{{/* @content */}}</main>{{end}}</body>`},
+		{"inside_if_else", `<body>{{if .Closed}}<p>closed</p>{{else}}<main>{{/* @content */}}</main>{{end}}</body>`},
+		{"inside_with", `<body>{{with .Wrap}}<section>{{/* @content */}}</section>{{end}}</body>`},
+		{"plain_comment_mentioning_content_in_attr", `<div title="{{/* note about @content */}}ok"></div>`},
+	}
+	for _, tc := range valid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			res := analyze(t, tc.tpl)
+			if len(res.Errors) != 0 {
+				t.Fatalf("unexpected errors for %q: %v", tc.tpl, res.Errors)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		tpl  string
+	}{
+		{"in_attr", `<div title="{{/* @content */}}"></div>`},
+		{"in_url_attr", `<a href="{{/* @content */}}">x</a>`},
+		{"in_textarea", `<textarea>{{/* @content */}}</textarea>`},
+		{"in_script", `<script>{{/* @content */}}</script>`},
+		{"in_script_json", `<script type="application/json">{{/* @content */}}</script>`},
+		{"in_style", `<style>{{/* @content */}}</style>`},
+		{"in_html_comment", `<!-- {{/* @content */}} -->`},
+		{"in_open_tag", `<div {{/* @content */}}></div>`},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			res := analyze(t, tc.tpl)
+			if len(res.Errors) == 0 {
+				t.Fatalf("expected error for %q, got none", tc.tpl)
+			}
+			joined := ""
+			for _, e := range res.Errors {
+				joined += e.Error() + "\n"
+			}
+			if !strings.Contains(joined, "@content marker is only allowed in HTML text context") {
+				t.Fatalf("errors = %q, want @content context error", joined)
+			}
+		})
+	}
+}

@@ -3297,3 +3297,793 @@ func TestScalarPtrRender(t *testing.T) {
 		})
 	}
 }
+
+func TestLayoutAndContent(t *testing.T) {
+	dir := setupTempModule(t, "example.test/layouts", map[string]string{
+		"views/types.go": `package views
+
+type Templates struct {
+	Site string
+}
+
+func (t *Templates) SiteName() string { return t.Site }
+
+// Package helper named "body" to verify layout's body func() parameter renames cleanly.
+func body() string { return "pkg-body" }
+
+type BaseData struct {
+	Title   string
+	ShowAds bool
+}
+
+type BannerData struct {
+	Heading string
+}
+
+type CondData struct {
+	Maintenance bool
+	Notice      string
+}
+
+type HomePage struct {
+	Base  BaseData
+	Items []string
+}
+
+type ArticlePage struct {
+	Base BaseData
+	Slug string
+	Text string
+}
+
+type PromoPage struct {
+	Banner   BannerData
+	PageNote string
+}
+
+type StatusPage struct {
+	Cond   CondData
+	Detail string
+}
+
+type FAQPage struct {
+	Base     BaseData
+	Question string
+}
+
+type OtherData struct {
+	Code int
+}
+
+type MailHeader struct {
+	Subject string
+}
+
+type OrderMail struct {
+	Header MailHeader
+	Order  int
+}
+`,
+		"views/templates/base.html": `{{define "base" -}}
+{{$hdr := .Title -}}
+{{$body := body -}}
+<!doctype html>
+<html>
+<head><title>{{$hdr}} | {{SiteName}}</title></head>
+<body data-b="{{$body}}">
+{{template "analytics" -}}
+<main>{{/* @content */}}{{if .ShowAds}}<aside>ad</aside>{{end}}</main>
+<footer>{{$hdr}}</footer>
+</body>
+</html>
+{{- end}}
+{{define "analytics"}}<i>m</i>{{end}}
+{{define "banner" -}}
+{{/* @data *BannerData */ -}}
+{{with .Heading}}<section><h1>{{.}}</h1>{{/* @content */}}</section>{{else}}<p>closed</p>{{end}}
+{{- end}}
+{{define "cond" -}}
+{{if .Maintenance}}<p>{{.Notice}}</p>{{else}}<main>{{/* @content */}}</main>{{end}}
+{{- end}}
+{{define "site/shell" -}}
+<div class="shell" data-t="{{.Title}}">{{/* @content */}}</div>
+{{- end}}
+{{define "unused-layout" -}}
+{{/* @data *BaseData */ -}}
+<div>unused {{.Title}} {{/* @content */}}</div>
+{{- end}}
+`,
+		"views/templates/admin.html": `<div class="admin">{{/* @content */}}</div>`,
+		"views/templates/home.html": `{{/* @data *HomePage */ -}}
+{{/* @layout base .Base */ -}}
+{{/*
+<style>
+@media (max-width: 600px) { .x { display: none; } }
+</style>
+*/ -}}
+<ul>{{range .Items}}<li>{{.}}</li>{{end}}</ul>{{- /*
+<style>
+@media (min-width: 900px) { .y { display: block; } }
+</style>
+*/}}`,
+		"views/templates/article.html": `{{/* @data *ArticlePage */ -}}
+{{/* @layout base .Base */ -}}
+<a href="/p/{{.Slug}}">{{.Text}}</a>`,
+		"views/templates/notfound.html": `{{/* @data *BaseData */ -}}
+{{/* @layout base . */ -}}
+<p>Not found: {{.Title}}</p>`,
+		"views/templates/promo.html": `{{/* @data *PromoPage */ -}}
+{{/* @layout banner .Banner */ -}}
+<p>{{.PageNote}}/{{$.PageNote}}</p>`,
+		"views/templates/status.html": `{{/* @data *StatusPage */ -}}
+{{/* @layout cond .Cond */ -}}
+<span>{{.Detail}}</span>`,
+		"views/templates/dash.html": `{{/* @data none */ -}}
+{{/* @layout admin.html */ -}}
+<b>ok</b>`,
+		"views/templates/pages.html": `{{define "faq" -}}
+{{/*
+FAQ page
+@data *FAQPage
+@layout "site/shell"` + "\u00a0" + `.Base
+*/ -}}
+<p>{{.Question}}</p>
+{{- end}}`,
+		"views/mail/wrap.txt": `{{define "mail-wrap" -}}
+Subject: {{.Subject}}
+---
+{{/* @content */}}
+---
+{{- end}}`,
+		"views/mail/order.txt": `{{/* @data *OrderMail */ -}}
+{{/* @layout mail-wrap .Header */ -}}
+Order #{{.Order}}`,
+	})
+
+	viewsDir := filepath.Join(dir, "views")
+	out, err := compiler.Run(compiler.Config{
+		WorkDir:   viewsDir,
+		Templates: []string{"templates"},
+		Text:      []string{"mail"},
+		Recv:      "t *Templates",
+		Out:       "templates_gen.go",
+	})
+	if err != nil {
+		t.Fatalf("compiler.Run layouts: %v", err)
+	}
+	if _, err := compiler.Run(compiler.Config{
+		WorkDir:   viewsDir,
+		Templates: []string{"templates"},
+		Text:      []string{"mail"},
+		Recv:      "t *Templates",
+		Out:       "templates_gen.go",
+		Check:     true,
+	}); err != nil {
+		t.Fatalf("compiler.Run -check layouts: %v", err)
+	}
+	genSrc := string(out.Source)
+	if strings.Contains(genSrc, "renderUnusedLayout") {
+		t.Fatalf("unused layout should not be emitted in generated Go code:\n%s", genSrc)
+	}
+	if !strings.Contains(genSrc, "_body func()") {
+		t.Fatalf("expected renamed _body func() parameter when package has body() helper:\n%s", genSrc)
+	}
+
+	writeFile(t, filepath.Join(viewsDir, "layout_test.go"), `package views
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/levmv/tpl"
+)
+
+func TestLayoutRendering(t *testing.T) {
+	v := &Templates{Site: "Demo"}
+
+	home := HomePage{
+		Base:  BaseData{Title: "Home & All", ShowAds: true},
+		Items: []string{"a", "b<c"},
+	}
+	wantHome := "<!doctype html>\n<html>\n<head><title>Home &amp; All | Demo</title></head>\n<body data-b=\"pkg-body\">\n<i>m</i><main><ul><li>a</li><li>b&lt;c</li></ul><aside>ad</aside></main>\n<footer>Home &amp; All</footer>\n</body>\n</html>"
+	if got := tpl.RenderString(v.Home, &home); got != wantHome {
+		t.Fatalf("Home:\ngot:  %q\nwant: %q", got, wantHome)
+	}
+	var sb bytes.Buffer
+	if err := tpl.WriteStream(&sb, v.Home, &home); err != nil {
+		t.Fatalf("WriteStream Home: %v", err)
+	}
+	if sb.String() != wantHome {
+		t.Fatalf("WriteStream Home mismatch:\ngot:  %q\nwant: %q", sb.String(), wantHome)
+	}
+
+	art := ArticlePage{
+		Base: BaseData{Title: "Post", ShowAds: false},
+		Slug: "go/1",
+		Text: "Read & enjoy",
+	}
+	wantArt := "<!doctype html>\n<html>\n<head><title>Post | Demo</title></head>\n<body data-b=\"pkg-body\">\n<i>m</i><main><a href=\"/p/go%2F1\">Read &amp; enjoy</a></main>\n<footer>Post</footer>\n</body>\n</html>"
+	if got := tpl.RenderString(v.Article, &art); got != wantArt {
+		t.Fatalf("Article:\ngot:  %q\nwant: %q", got, wantArt)
+	}
+
+	nf := BaseData{Title: "404"}
+	wantNF := "<!doctype html>\n<html>\n<head><title>404 | Demo</title></head>\n<body data-b=\"pkg-body\">\n<i>m</i><main><p>Not found: 404</p></main>\n<footer>404</footer>\n</body>\n</html>"
+	if got := tpl.RenderString(v.Notfound, &nf); got != wantNF {
+		t.Fatalf("Notfound:\ngot:  %q\nwant: %q", got, wantNF)
+	}
+
+	// @content inside with: renders page content with page's own . and $ when truthy, skips when falsy.
+	promoOn := PromoPage{Banner: BannerData{Heading: "Sale"}, PageNote: "50%"}
+	if got := tpl.RenderString(v.Promo, &promoOn); got != "<section><h1>Sale</h1><p>50%/50%</p></section>" {
+		t.Fatalf("Promo on = %q", got)
+	}
+	promoOff := PromoPage{Banner: BannerData{Heading: ""}, PageNote: "hidden"}
+	if got := tpl.RenderString(v.Promo, &promoOff); got != "<p>closed</p>" {
+		t.Fatalf("Promo off = %q", got)
+	}
+
+	// @content inside else branch of if.
+	stMaint := StatusPage{Cond: CondData{Maintenance: true, Notice: "Back soon"}, Detail: "ignored"}
+	if got := tpl.RenderString(v.Status, &stMaint); got != "<p>Back soon</p>" {
+		t.Fatalf("Status maintenance = %q", got)
+	}
+	stLive := StatusPage{Cond: CondData{Maintenance: false}, Detail: "Live"}
+	if got := tpl.RenderString(v.Status, &stLive); got != "<main><span>Live</span></main>" {
+		t.Fatalf("Status live = %q", got)
+	}
+
+	// Standalone file-root layout with no data + @data none page.
+	{
+		tw := tpl.Acquire()
+		v.Dash(tw)
+		got := tw.String()
+		tw.Release()
+		if got != "<div class=\"admin\"><b>ok</b></div>" {
+			t.Fatalf("Dash = %q", got)
+		}
+	}
+
+	// {{define}} page entrypoint with quoted layout name containing slash.
+	faq := FAQPage{Base: BaseData{Title: "FAQ"}, Question: "Why?"}
+	if got := tpl.RenderString(v.Faq, &faq); got != "<div class=\"shell\" data-t=\"FAQ\"><p>Why?</p></div>" {
+		t.Fatalf("Faq = %q", got)
+	}
+
+	// Plain-text layout (verbatim, no HTML escaping).
+	mail := OrderMail{Header: MailHeader{Subject: "A & B"}, Order: 42}
+	if got := tpl.RenderString(v.Order, &mail); got != "Subject: A & B\n---\nOrder #42\n---" {
+		t.Fatalf("Order text = %q", got)
+	}
+}
+
+func TestLayoutZeroAllocs(t *testing.T) {
+	v := &Templates{Site: "Demo"}
+	items := []string{"one", "two", "three"}
+	tw := tpl.Acquire()
+	defer tw.Release()
+
+	// Warm up buffer capacity.
+	warm := HomePage{Base: BaseData{Title: "Home", ShowAds: true}, Items: items}
+	v.Home(tw, &warm)
+
+	// 1. Model prepared outside loop.
+	allocsPre := testing.AllocsPerRun(200, func() {
+		tw.Reset()
+		v.Home(tw, &warm)
+	})
+	if allocsPre != 0 {
+		t.Fatalf("layout render (preallocated model) = %.1f allocs/run, want 0", allocsPre)
+	}
+
+	// 2. Model constructed inside loop (verifies func() closure keeps page struct on stack).
+	allocsLoop := testing.AllocsPerRun(200, func() {
+		tw.Reset()
+		page := HomePage{
+			Base:  BaseData{Title: "Home", ShowAds: true},
+			Items: items,
+		}
+		v.Home(tw, &page)
+	})
+	if allocsLoop != 0 {
+		t.Fatalf("layout render (in-loop model) = %.1f allocs/run, want 0", allocsLoop)
+	}
+}
+`)
+	runGoTest(t, dir)
+
+	// Verify free-function mode (without -recv) with layouts as well.
+	freeDir := setupTempModule(t, "example.test/free_layout", map[string]string{
+		"views/types.go": `package views
+
+type Base struct{ Title string }
+type IndexPage struct {
+	Base Base
+	Body string
+}
+`,
+		"views/templates/base.html":  `{{define "base"}}<h1>{{.Title}}</h1>{{/* @content */}}{{end}}`,
+		"views/templates/index.html": `{{/* @layout base .Base */}}<p>{{.Body}}</p>`,
+		"views/free_test.go": `package views
+
+import (
+	"testing"
+
+	"github.com/levmv/tpl"
+)
+
+func TestFreeLayout(t *testing.T) {
+	p := IndexPage{Base: Base{Title: "Hi"}, Body: "World"}
+	if got := tpl.RenderString(Index, &p); got != "<h1>Hi</h1><p>World</p>" {
+		t.Fatalf("Index = %q", got)
+	}
+}
+`,
+	})
+	if _, err := compiler.Run(compiler.Config{
+		WorkDir:   filepath.Join(freeDir, "views"),
+		Templates: []string{"templates"},
+		Out:       "templates_gen.go",
+	}); err != nil {
+		t.Fatalf("compiler.Run free layout: %v", err)
+	}
+	runGoTest(t, freeDir)
+
+	// Negative tests for @layout and @content.
+	negCases := []struct {
+		name      string
+		htmlFiles map[string]string
+		textFiles map[string]string
+		wantSubs  []string
+	}{
+		{
+			name: "missing_layout",
+			htmlFiles: map[string]string{
+				"p.html": `{{/* @data *HomePage */}}{{/* @layout missing .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`layout template "missing" is not defined`},
+		},
+		{
+			name: "target_not_a_layout",
+			htmlFiles: map[string]string{
+				"part.html": `{{define "part"}}<p>{{.Title}}</p>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout part .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`template "part" is not a layout`},
+		},
+		{
+			name: "call_layout_with_template",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<div>{{/* @content */}}</div>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{template "base" .Base}}`,
+			},
+			wantSubs: []string{`layout "base" cannot be called with {{template}}`, `@layout base`},
+		},
+		{
+			name: "content_in_range",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}{{range .Items}}{{/* @content */}}{{end}}{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base . */}}<p>x</p>`,
+			},
+			wantSubs: []string{`@content cannot be used inside range`},
+		},
+		{
+			name: "content_in_if_inside_range",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}{{range .Items}}{{if .}}{{/* @content */}}{{end}}{{end}}{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base . */}}<p>x</p>`,
+			},
+			wantSubs: []string{`@content cannot be used inside range`},
+		},
+		{
+			name: "content_in_range_else",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}{{range .Items}}x{{else}}{{/* @content */}}{{end}}{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base . */}}<p>x</p>`,
+			},
+			wantSubs: []string{`@content cannot be used inside range`},
+		},
+		{
+			name: "duplicate_content_in_branches",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}{{if .ShowAds}}<a>{{/* @content */}}</a>{{else}}<b>{{/* @content */}}</b>{{end}}{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`duplicate @content marker in layout`},
+		},
+		{
+			name: "content_with_args",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<div>{{/* @content .Title */}}</div>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`@content directive takes no arguments`},
+		},
+		{
+			name: "content_in_attr",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<div title="{{/* @content */}}"></div>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`@content marker is only allowed in HTML text context`},
+		},
+		{
+			name: "content_in_textarea",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<textarea>{{/* @content */}}</textarea>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`@content marker is only allowed in HTML text context`},
+		},
+		{
+			name: "content_in_script",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<script>{{/* @content */}}</script>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`@content marker is only allowed in HTML text context`},
+		},
+		{
+			name: "typo_contnet_in_body",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<main>{{/* @contnet */}}</main>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}<p>x</p>`,
+			},
+			wantSubs: []string{`unknown directive "@contnet"`},
+		},
+		{
+			name: "misplaced_layout_in_body",
+			htmlFiles: map[string]string{
+				"p.html": `{{/* @data *HomePage */}}<p>hi</p>{{/* @layout base .Base */}}`,
+			},
+			wantSubs: []string{`@layout directive must appear at the top of the template`},
+		},
+		{
+			name: "layout_on_partial_without_data",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<div>{{/* @content */}}</div>{{end}}`,
+				"part.html": `{{define "part"}}{{/* @layout base . */}}<p>x</p>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{template "part" .Base}}`,
+			},
+			wantSubs: []string{`@layout directive requires @data directive`},
+		},
+		{
+			name: "nested_layout_on_layout",
+			htmlFiles: map[string]string{
+				"outer.html": `{{define "outer"}}<div>{{/* @content */}}</div>{{end}}`,
+				"inner.html": `{{define "inner"}}{{/* @layout outer . */}}<section>{{/* @content */}}</section>{{end}}`,
+				"p.html":     `{{/* @data *HomePage */}}{{/* @layout inner .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`layout template cannot itself use @layout`},
+		},
+		{
+			name: "func_on_layout",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}{{/* @func RenderBase */}}<div>{{/* @content */}}</div>{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base .Base */}}<p>x</p>`,
+			},
+			wantSubs: []string{`@func directive cannot be used on a layout template`},
+		},
+		{
+			name: "cross_mode_html_to_text_layout",
+			htmlFiles: map[string]string{
+				"p.html": `{{/* @data *HomePage */}}{{/* @layout tbase .Base */}}<p>x</p>`,
+			},
+			textFiles: map[string]string{
+				"tbase.txt": `{{define "tbase"}}[{{/* @content */}}]{{end}}`,
+			},
+			wantSubs: []string{`cannot use text layout "tbase" from html template`},
+		},
+		{
+			name: "cross_mode_text_to_html_layout",
+			htmlFiles: map[string]string{
+				"hbase.html": `{{define "hbase"}}<div>{{/* @content */}}</div>{{end}}`,
+			},
+			textFiles: map[string]string{
+				"p.txt": `{{/* @data *HomePage */}}{{/* @layout hbase .Base */}}hi`,
+			},
+			wantSubs: []string{`cannot use html layout "hbase" from text template`},
+		},
+		{
+			name: "typo_in_mixed_leading_comment",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<p>{{.Title}}</p>{{/* @content */}}{{end}}`,
+				"p.html":    "{{/*\nSearch results\n@data *HomePage\n@layuot base .Base\n*/}}\n<p>ok</p>",
+			},
+			wantSubs: []string{`p.html:4:1:`, `unknown directive "@layuot"`},
+		},
+		{
+			name: "layout_arg_typo_reports_exact_multiline_pos",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<p>{{.Title}}</p>{{/* @content */}}{{end}}`,
+				"p.html":    "{{/*\nPage header\n@data *HomePage\n@layout base .Base | unknownHelper\n*/}}\n<p>ok</p>",
+			},
+			wantSubs: []string{`p.html:4:22:`, `unknown function "unknownHelper"`, `@layout base .Base | unknownHelper`},
+		},
+		{
+			name: "layout_arg_field_typo_reports_exact_col",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<p>{{.Title}}</p>{{/* @content */}}{{end}}`,
+				"p.html":    "{{/* @data *HomePage */}}\n{{/* @layout base .NoSuchField */}}\n<p>ok</p>",
+			},
+			wantSubs: []string{`p.html:2:19:`, `has no field or method NoSuchField`},
+		},
+		{
+			name: "layout_generated_name_collision_hint",
+			htmlFiles: map[string]string{
+				"a.html": `{{define "base_one"}}<div>{{/* @content */}}</div>{{end}}`,
+				"b.html": `{{define "base-one"}}<p>x</p>{{end}}`,
+				"p.html": `{{/* @data *HomePage */}}{{/* @layout base_one */}}{{template "base-one"}}`,
+			},
+			wantSubs: []string{`generated function name "renderBaseOne" conflicts`, `update its @layout references`},
+		},
+		{
+			name: "layout_arg_decl_rejected",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<p>{{.Title}}</p>{{/* @content */}}{{end}}`,
+				"p.html":    `{{/* @data *HomePage */}}{{/* @layout base $x := .Base */}}<p>ok</p>`,
+			},
+			wantSubs: []string{`invalid @layout argument`},
+		},
+		{
+			name: "layout_type_mismatch_inferred",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<p>{{.Title}}</p>{{/* @content */}}{{end}}`,
+				"a.html":    `{{/* @data *HomePage */}}{{/* @layout base .Base */}}<p>a</p>`,
+				"b.html":    `{{/* @data *OtherData */}}{{/* @layout base . */}}<p>b</p>`,
+			},
+			wantSubs: []string{`layout "base" expects *BaseData, got *OtherData`},
+		},
+		{
+			name: "layout_unused_data_hint",
+			htmlFiles: map[string]string{
+				"bare.html": `{{define "bare"}}<main>{{/* @content */}}</main>{{end}}`,
+				"a.html":    `{{/* @data *HomePage */}}{{/* @layout bare . */}}<p>a</p>`,
+				"b.html":    `{{/* @data *OtherData */}}{{/* @layout bare . */}}<p>b</p>`,
+			},
+			wantSubs: []string{
+				`layout "bare" expects *HomePage, got *OtherData`,
+				`layout "bare" does not use its data; use {{/* @layout bare */}} without an argument at all call sites`,
+			},
+		},
+		{
+			name: "layout_explicit_data_mismatch",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}{{/* @data *BaseData */}}<p>{{.Title}}</p>{{/* @content */}}{{end}}`,
+				"b.html":    `{{/* @data *OtherData */}}{{/* @layout base . */}}<p>b</p>`,
+			},
+			wantSubs: []string{`layout "base" expects *BaseData, got *OtherData`, `layout "base" declares @data *BaseData`},
+		},
+		{
+			name: "layout_unexpected_arg_for_no_data",
+			htmlFiles: map[string]string{
+				"bare.html": `{{define "bare"}}{{/* @data none */}}<div>{{/* @content */}}</div>{{end}}`,
+				"a.html":    `{{/* @data *HomePage */}}{{/* @layout bare .Base */}}<p>a</p>`,
+			},
+			wantSubs: []string{`layout "bare" expects no data argument`, `use {{/* @layout bare */}} without an argument`},
+		},
+		{
+			name: "layout_missing_required_arg",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}{{/* @data *BaseData */}}<p>{{.Title}}</p>{{/* @content */}}{{end}}`,
+				"a.html":    `{{/* @data *HomePage */}}{{/* @layout base */}}<p>a</p>`,
+			},
+			wantSubs: []string{`layout "base" requires data of type *BaseData`},
+		},
+		{
+			name: "error_inside_layout_attaches_caller",
+			htmlFiles: map[string]string{
+				"base.html": `{{define "base"}}<p>{{.MissingField}}</p>{{/* @content */}}{{end}}`,
+				"a.html":    "{{/* @data *HomePage */}}\n{{/* @layout base .Base */}}\n<p>a</p>",
+			},
+			wantSubs: []string{`has no field or method MissingField`, `called from`, `a.html:2`},
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run("neg_"+tc.name, func(t *testing.T) {
+			subDir := filepath.Join(viewsDir, "neg_"+tc.name)
+			var htmlPaths, textPaths []string
+			for name, content := range tc.htmlFiles {
+				p := filepath.Join(subDir, name)
+				writeFile(t, p, content)
+				htmlPaths = append(htmlPaths, p)
+			}
+			for name, content := range tc.textFiles {
+				p := filepath.Join(subDir, name)
+				writeFile(t, p, content)
+				textPaths = append(textPaths, p)
+			}
+			_, err := compiler.Compile(compiler.Config{
+				WorkDir:   viewsDir,
+				Templates: htmlPaths,
+				Text:      textPaths,
+				Recv:      "t *Templates",
+				Out:       "templates_gen.go",
+			})
+			if err == nil {
+				t.Fatalf("expected error containing %v, got nil", tc.wantSubs)
+			}
+			msg := err.Error()
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(msg, sub) {
+					t.Fatalf("error = %q, want substring %q", msg, sub)
+				}
+			}
+		})
+	}
+
+	// Verify layout collision against package-level func and receiver method
+	// does NOT suggest @func (which layouts forbid).
+	t.Run("layout_pkg_and_recv_collision_hints", func(t *testing.T) {
+		clashDir := setupTempModule(t, "example.test/layout_clash", map[string]string{
+			"views/types.go": `package views
+
+type Views struct{}
+func (v *Views) renderBase() {}
+func renderShell() {}
+type Page struct{}
+`,
+			"views/pkg/base.html":  `{{define "shell"}}<div>{{/* @content */}}</div>{{end}}`,
+			"views/pkg/p.html":     `{{/* @data *Page */}}{{/* @layout shell */}}<p>x</p>`,
+			"views/recv/base.html": `{{define "base"}}<div>{{/* @content */}}</div>{{end}}`,
+			"views/recv/p.html":    `{{/* @data *Page */}}{{/* @layout base */}}<p>x</p>`,
+		})
+		clashViews := filepath.Join(clashDir, "views")
+
+		_, err := compiler.Compile(compiler.Config{
+			WorkDir:   clashViews,
+			Templates: []string{"pkg"},
+			Out:       "templates_gen.go",
+		})
+		if err == nil {
+			t.Fatal("expected package collision error, got nil")
+		}
+		if strings.Contains(err.Error(), "@func") || !strings.Contains(err.Error(), "update @layout references") {
+			t.Fatalf("unexpected pkg collision error:\n%s", err.Error())
+		}
+
+		_, err = compiler.Compile(compiler.Config{
+			WorkDir:   clashViews,
+			Templates: []string{"recv"},
+			Recv:      "v *Views",
+			Out:       "templates_gen.go",
+		})
+		if err == nil {
+			t.Fatal("expected receiver method collision error, got nil")
+		}
+		if strings.Contains(err.Error(), "@func") || !strings.Contains(err.Error(), "update @layout references") {
+			t.Fatalf("unexpected recv collision error:\n%s", err.Error())
+		}
+	})
+}
+
+func TestCompilerDiagnosticHints(t *testing.T) {
+	dir := setupTempModule(t, "example.test/hints", map[string]string{
+		"views/types.go": `package views
+
+type Group struct {
+	Name string
+}
+
+type PageA struct {
+	Title  string
+	Meta   Group
+	Groups []Group
+}
+
+type PageB struct {
+	Label string
+}
+
+func siteVer() string { return "1" }
+`,
+	})
+	viewsDir := filepath.Join(dir, "views")
+
+	t.Run("struct_in_with_suggests_var_binding", func(t *testing.T) {
+		p := filepath.Join(viewsDir, "with_index.html")
+		writeFile(t, p, `{{/* @data *PageA */}}{{with index .Groups 0}}{{.Name}}{{end}}`)
+		_, err := compiler.Compile(compiler.Config{
+			WorkDir:   viewsDir,
+			Templates: []string{p},
+			Out:       "templates_gen.go",
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			"struct value of type Group cannot be used as a condition",
+			"to bind a value, use {{$x := index .Groups 0}} and refer to its fields as {{$x.Field}}",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("error = %q, want substring %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("struct_in_with_decl_preserves_var_name", func(t *testing.T) {
+		p := filepath.Join(viewsDir, "with_decl.html")
+		writeFile(t, p, `{{/* @data *PageA */}}{{with $g := index .Groups 0}}{{$g.Name}}{{end}}`)
+		_, err := compiler.Compile(compiler.Config{
+			WorkDir:   viewsDir,
+			Templates: []string{p},
+			Out:       "templates_gen.go",
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		msg := err.Error()
+		want := "to bind a value, use {{$g := index .Groups 0}} and refer to its fields as {{$g.Field}}"
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error = %q, want substring %q", msg, want)
+		}
+	})
+
+	t.Run("struct_in_if_keeps_condition_hint", func(t *testing.T) {
+		p := filepath.Join(viewsDir, "if_struct.html")
+		writeFile(t, p, `{{/* @data *PageA */}}{{if .Meta}}{{.Meta.Name}}{{end}}`)
+		_, err := compiler.Compile(compiler.Config{
+			WorkDir:   viewsDir,
+			Templates: []string{p},
+			Out:       "templates_gen.go",
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "check a specific field (e.g. .Field.URL) or use a pointer") {
+			t.Fatalf("error = %q, want original if hint", msg)
+		}
+		if strings.Contains(msg, "to bind a value") {
+			t.Fatalf("if should not receive with hint: %q", msg)
+		}
+	})
+
+	t.Run("static_partial_called_with_mismatched_types", func(t *testing.T) {
+		sub := filepath.Join(viewsDir, "static_partial")
+		writeFile(t, filepath.Join(sub, "metrika.html"), `{{define "metrika"}}<script src="/m.js"></script>{{/* static */}}{{end}}`)
+		writeFile(t, filepath.Join(sub, "a.html"), `{{/* @data *PageA */}}{{template "metrika" .}}`)
+		writeFile(t, filepath.Join(sub, "b.html"), `{{/* @data *PageB */}}{{template "metrika" .}}`)
+		_, err := compiler.Compile(compiler.Config{
+			WorkDir:   viewsDir,
+			Templates: []string{sub},
+			Out:       "templates_gen.go",
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			`template "metrika" expects *PageA, got *PageB`,
+			`template "metrika" does not use its data; call {{template "metrika"}} without an argument at all call sites`,
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("error = %q, want substring %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("partial_using_root_inside_with_keeps_common_field_hint", func(t *testing.T) {
+		sub := filepath.Join(viewsDir, "uses_root_partial")
+		writeFile(t, filepath.Join(sub, "part.html"), `{{define "banner"}}{{with siteVer}}<span>{{$.Title}}</span>{{end}}{{end}}`)
+		writeFile(t, filepath.Join(sub, "a.html"), `{{/* @data *PageA */}}{{template "banner" .}}`)
+		writeFile(t, filepath.Join(sub, "b.html"), `{{/* @data *PageB */}}{{template "banner" .}}`)
+		_, err := compiler.Compile(compiler.Config{
+			WorkDir:   viewsDir,
+			Templates: []string{sub},
+			Out:       "templates_gen.go",
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "does not use its data") {
+			t.Fatalf("partial using $.Title inside with should NOT be flagged as unused-data: %q", msg)
+		}
+		if !strings.Contains(msg, "pass a common field") {
+			t.Fatalf("error = %q, want common-field hint", msg)
+		}
+	})
+}

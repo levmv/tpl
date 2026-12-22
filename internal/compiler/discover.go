@@ -33,19 +33,26 @@ type templateInput struct {
 }
 
 type templateDef struct {
-	Name       string       // template lookup name (e.g. "article_body" or "item.html")
-	Mode       templateMode // HTML (with HTML5 context escaping) or plain text
-	File       string       // absolute path to source file
-	Source     string       // full file source (for line/col diagnostics)
-	Root       *parse.ListNode
-	IsFileRoot bool   // true for top-level page file (not {{define}})
-	HasDataDir bool   // explicit {{/* @data ... */}}
-	DataExpr   string // raw expression after @data (or "none")
-	DataPos    parse.Pos
-	FuncDir    string // explicit {{/* @func ... */}}
-	FuncPos    parse.Pos
-	GoFuncName string // generated Go function/method name
-	IsEntry    bool   // exported entrypoint (has @data or non-empty page file)
+	Name         string       // template lookup name (e.g. "article_body" or "item.html")
+	Mode         templateMode // HTML (with HTML5 context escaping) or plain text
+	File         string       // absolute path to source file
+	Source       string       // full file source (for line/col diagnostics)
+	Root         *parse.ListNode
+	IsFileRoot   bool   // true for top-level page file (not {{define}})
+	HasDataDir   bool   // explicit {{/* @data ... */}}
+	DataExpr     string // raw expression after @data (or "none")
+	DataPos      parse.Pos
+	FuncDir      string // explicit {{/* @func ... */}}
+	FuncPos      parse.Pos
+	LayoutName   string // explicit {{/* @layout <name> [arg] */}}
+	LayoutArg    string // optional Go template pipeline expr after layout name
+	LayoutPos    parse.Pos
+	LayoutArgPos parse.Pos
+	HasContent   bool // template contains {{/* @content */}} (layout template)
+	ContentNode  *parse.CommentNode
+	ContentPos   parse.Pos
+	GoFuncName   string // generated Go function/method name
+	IsEntry      bool   // exported entrypoint (has @data or non-empty page file)
 }
 
 func resolveTemplateInputs(workDir string, htmlInputs, textInputs []string) ([]templateInput, error) {
@@ -207,7 +214,16 @@ func parseTemplateFiles(files []templateInput, diags *diagCollector) (map[string
 				Root:   t.Root,
 			}
 			extractDirectives(def, diags)
-			if def.HasDataDir {
+			if def.HasContent {
+				if def.FuncDir != "" {
+					diags.add(def, def.FuncPos, 5, "@func directive cannot be used on a layout template", "remove @func from the layout")
+				}
+				if def.LayoutName != "" {
+					diags.add(def, def.LayoutPos, 7, "layout template cannot itself use @layout", "compose shared blocks via {{template}} inside the layout")
+				}
+				def.GoFuncName = "render" + exportedName(name)
+				validateDerivedFuncName(def, diags)
+			} else if def.HasDataDir {
 				def.IsEntry = true
 				if def.FuncDir != "" {
 					def.GoFuncName = def.FuncDir
@@ -218,6 +234,9 @@ func parseTemplateFiles(files []templateInput, diags *diagCollector) (map[string
 			} else {
 				if def.FuncDir != "" {
 					diags.add(def, def.FuncPos, 5, "@func directive requires @data directive", "add {{/* @data *YourType */}} or remove @func")
+				}
+				if def.LayoutName != "" {
+					diags.add(def, def.LayoutPos, 7, "@layout directive requires @data directive", "add {{/* @data *YourType */}} or remove @layout")
 				}
 				def.GoFuncName = "render" + exportedName(name)
 				validateDerivedFuncName(def, diags)
@@ -245,11 +264,30 @@ func parseTemplateFiles(files []templateInput, diags *diagCollector) (map[string
 
 		isPartialOnlyFile := strings.HasPrefix(baseName, "_")
 		isEmptyRoot := parse.IsEmptyTree(rootTree.Root)
-		if isEmptyRoot && !rootDef.HasDataDir && rootDef.FuncDir == "" {
+		if isEmptyRoot && !rootDef.HasDataDir && rootDef.FuncDir == "" && rootDef.LayoutName == "" && !rootDef.HasContent {
+			continue
+		}
+		if rootDef.HasContent {
+			if rootDef.FuncDir != "" {
+				diags.add(rootDef, rootDef.FuncPos, 5, "@func directive cannot be used on a layout template", "remove @func from the layout")
+			}
+			if rootDef.LayoutName != "" {
+				diags.add(rootDef, rootDef.LayoutPos, 7, "layout template cannot itself use @layout", "compose shared blocks via {{template}} inside the layout")
+			}
+			rootDef.GoFuncName = "render" + exportedName(baseName)
+			validateDerivedFuncName(rootDef, diags)
+			if prev, exists := byName[baseName]; exists {
+				diags.add(rootDef, rootDef.Root.Position(), 1,
+					fmt.Sprintf("duplicate template definition %q (already defined in %s)", baseName, diags.relPath(prev.File)),
+					"rename one of the files or narrow -templates inputs")
+				continue
+			}
+			byName[baseName] = rootDef
+			order = append(order, rootDef)
 			continue
 		}
 		if isPartialOnlyFile && !rootDef.HasDataDir {
-			if !isEmptyRoot {
+			if !isEmptyRoot || rootDef.LayoutName != "" || rootDef.FuncDir != "" {
 				diags.add(rootDef, rootDef.Root.Position(), 1,
 					fmt.Sprintf("partial file %q has top-level content outside {{define}}", baseName),
 					"wrap the content in {{define \"...\"}} or remove the leading '_' from the filename")
@@ -292,65 +330,273 @@ func parseTemplateFiles(files []templateInput, diags *diagCollector) (map[string
 	return byName, order
 }
 
-// extractDirectives scans leading comment nodes (skipping whitespace text nodes
-// without removing them from the AST) for @data and @func directives.
+// extractDirectives scans leading comment nodes for @data, @func, and @layout
+// directives, then walks the entire template AST for @content markers and any
+// misplaced or unknown @-directives.
 func extractDirectives(def *templateDef, diags *diagCollector) {
 	if def.Root == nil {
 		return
 	}
+	leadingComments := map[*parse.CommentNode]bool{}
+leadingLoop:
 	for _, node := range def.Root.Nodes {
 		switch n := node.(type) {
 		case *parse.TextNode:
 			if strings.TrimSpace(string(n.Text)) != "" {
-				return
+				break leadingLoop
 			}
 		case *parse.CommentNode:
-			body := strings.TrimSpace(n.Text)
-			body = strings.TrimPrefix(body, "/*")
-			body = strings.TrimSuffix(body, "*/")
-			for line := range strings.SplitSeq(body, "\n") {
-				line = strings.TrimSpace(line)
-				if !strings.HasPrefix(line, "@") {
+			if commentContainsDirective(n.Text, "@content") {
+				// @content marks the start of layout body; stop leading-directive scan.
+				break leadingLoop
+			}
+			leadingComments[n] = true
+			lines := commentLines(n)
+			allDirectiveLines := len(lines) > 0
+			hasKnownDirective := false
+			for _, ln := range lines {
+				if !strings.HasPrefix(ln.text, "@") {
+					allDirectiveLines = false
 					continue
 				}
-				fields := strings.Fields(line)
+				if fields := strings.Fields(ln.text); len(fields) > 0 {
+					switch fields[0] {
+					case "@data", "@func", "@layout":
+						hasKnownDirective = true
+					}
+				}
+			}
+			for _, ln := range lines {
+				if !strings.HasPrefix(ln.text, "@") {
+					continue
+				}
+				fields := strings.Fields(ln.text)
 				if len(fields) == 0 {
 					continue
 				}
 				dir := fields[0]
-				rest := strings.TrimSpace(strings.TrimPrefix(line, dir))
+				afterDir := ln.text[len(dir):]
+				trimmedAfterDir := strings.TrimLeftFunc(afterDir, unicode.IsSpace)
+				restPos := ln.pos + parse.Pos(len(dir)+len(afterDir)-len(trimmedAfterDir))
+				rest := strings.TrimSpace(trimmedAfterDir)
 				switch dir {
 				case "@data":
 					if rest == "" {
-						diags.add(def, n.Position(), 5, "@data directive requires a Go type or \"none\"", "example: {{/* @data *PageView */}}")
+						diags.add(def, ln.pos, 5, "@data directive requires a Go type or \"none\"", "example: {{/* @data *PageView */}}")
 						continue
 					}
 					if def.HasDataDir {
-						diags.add(def, n.Position(), 5, "duplicate @data directive", "keep a single @data directive per template")
+						diags.add(def, ln.pos, 5, "duplicate @data directive", "keep a single @data directive per template")
 						continue
 					}
 					def.HasDataDir = true
 					def.DataExpr = rest
-					def.DataPos = n.Position()
+					def.DataPos = restPos
 				case "@func":
 					if rest == "" || len(fields) != 2 || !token.IsIdentifier(fields[1]) || token.IsKeyword(fields[1]) || fields[1] == "_" {
-						diags.add(def, n.Position(), 5, "@func directive requires a single valid Go identifier", "example: {{/* @func RenderItem */}}")
+						diags.add(def, ln.pos, 5, "@func directive requires a single valid Go identifier", "example: {{/* @func RenderItem */}}")
 						continue
 					}
 					if def.FuncDir != "" {
-						diags.add(def, n.Position(), 5, "duplicate @func directive", "keep a single @func directive per template")
+						diags.add(def, ln.pos, 5, "duplicate @func directive", "keep a single @func directive per template")
 						continue
 					}
 					def.FuncDir = fields[1]
-					def.FuncPos = n.Position()
+					def.FuncPos = ln.pos
+				case "@layout":
+					layoutName, layoutArg, argOffset, ok := parseLayoutDirective(rest)
+					if !ok {
+						diags.add(def, ln.pos, 7, "@layout directive requires a layout template name", "example: {{/* @layout base .BaseData */}}")
+						continue
+					}
+					if def.LayoutName != "" {
+						diags.add(def, ln.pos, 7, "duplicate @layout directive", "keep a single @layout directive per template")
+						continue
+					}
+					def.LayoutName = layoutName
+					def.LayoutArg = layoutArg
+					def.LayoutPos = ln.pos
+					if layoutArg != "" {
+						def.LayoutArgPos = restPos + parse.Pos(argOffset)
+					} else {
+						def.LayoutArgPos = ln.pos
+					}
 				default:
-					diags.add(def, n.Position(), len(dir), fmt.Sprintf("unknown directive %q", dir), "supported directives are @data and @func")
+					if (allDirectiveLines || hasKnownDirective) && !strings.ContainsAny(ln.text, "{};") {
+						diags.add(def, ln.pos, len(dir), fmt.Sprintf("unknown directive %q", dir), "supported directives are @data, @func, @layout, and @content")
+					}
 				}
 			}
 		default:
-			return
+			break leadingLoop
 		}
 	}
+
+	scanBodyDirectives(def, def.Root, false, leadingComments, diags)
+}
+
+func scanBodyDirectives(def *templateDef, list *parse.ListNode, inRange bool, leadingComments map[*parse.CommentNode]bool, diags *diagCollector) {
+	if list == nil {
+		return
+	}
+	for _, node := range list.Nodes {
+		switch n := node.(type) {
+		case *parse.CommentNode:
+			if leadingComments[n] {
+				continue
+			}
+			lines := commentLines(n)
+			for _, ln := range lines {
+				if !strings.HasPrefix(ln.text, "@") {
+					continue
+				}
+				fields := strings.Fields(ln.text)
+				if len(fields) == 0 {
+					continue
+				}
+				dir := fields[0]
+				switch dir {
+				case "@content":
+					if len(fields) != 1 || len(lines) > 1 {
+						diags.add(def, ln.pos, 8, "@content directive takes no arguments and must be in its own comment", "write {{/* @content */}}")
+						def.HasContent = true
+						continue
+					}
+					if inRange {
+						diags.add(def, ln.pos, 8, "@content cannot be used inside range", "move {{/* @content */}} outside range (allowed at top level or inside if/with)")
+						def.HasContent = true
+						continue
+					}
+					if def.HasContent {
+						diags.add(def, ln.pos, 8, "duplicate @content marker in layout", "keep a single {{/* @content */}} marker per layout")
+						continue
+					}
+					def.HasContent = true
+					def.ContentNode = n
+					def.ContentPos = ln.pos
+				case "@data", "@func", "@layout":
+					diags.add(def, ln.pos, len(dir),
+						fmt.Sprintf("%s directive must appear at the top of the template", dir),
+						"move the directive before any markup or template actions")
+				default:
+					if len(lines) == 1 && len(fields) == 1 {
+						diags.add(def, ln.pos, len(dir),
+							fmt.Sprintf("unknown directive %q", dir),
+							"supported directives are @data, @func, @layout, and @content")
+					}
+				}
+			}
+		case *parse.IfNode:
+			scanBodyDirectives(def, n.List, inRange, leadingComments, diags)
+			scanBodyDirectives(def, n.ElseList, inRange, leadingComments, diags)
+		case *parse.WithNode:
+			scanBodyDirectives(def, n.List, inRange, leadingComments, diags)
+			scanBodyDirectives(def, n.ElseList, inRange, leadingComments, diags)
+		case *parse.RangeNode:
+			scanBodyDirectives(def, n.List, true, leadingComments, diags)
+			scanBodyDirectives(def, n.ElseList, true, leadingComments, diags)
+		}
+	}
+}
+
+type commentLine struct {
+	text string
+	pos  parse.Pos
+}
+
+func commentLines(n *parse.CommentNode) []commentLine {
+	raw := n.Text
+	bodyStart := 0
+	if idx := strings.Index(raw, "/*"); idx >= 0 {
+		bodyStart = idx + 2
+	}
+	bodyEnd := len(raw)
+	if idx := strings.LastIndex(raw[bodyStart:], "*/"); idx >= 0 {
+		bodyEnd = bodyStart + idx
+	}
+	var out []commentLine
+	for i := bodyStart; i < bodyEnd; {
+		nl := strings.IndexByte(raw[i:bodyEnd], '\n')
+		segEnd := bodyEnd
+		if nl >= 0 {
+			segEnd = i + nl
+		}
+		seg := raw[i:segEnd]
+		trimmedLeft := strings.TrimLeftFunc(seg, unicode.IsSpace)
+		leadWS := len(seg) - len(trimmedLeft)
+		trimmed := strings.TrimSpace(trimmedLeft)
+		if trimmed != "" {
+			out = append(out, commentLine{
+				text: trimmed,
+				pos:  n.Position() + parse.Pos(i+leadWS),
+			})
+		}
+		if nl < 0 {
+			break
+		}
+		i = segEnd + 1
+	}
+	return out
+}
+
+func unwrapComment(text string) string {
+	body := strings.TrimSpace(text)
+	body = strings.TrimPrefix(body, "/*")
+	body = strings.TrimSuffix(body, "*/")
+	return body
+}
+
+func commentContainsDirective(text, target string) bool {
+	for line := range strings.SplitSeq(unwrapComment(text), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) > 0 && fields[0] == target {
+			return true
+		}
+	}
+	return false
+}
+
+func parseLayoutDirective(rest string) (name, arg string, argOffset int, ok bool) {
+	if rest == "" {
+		return "", "", 0, false
+	}
+	if rest[0] == '"' {
+		quoted, err := strconv.QuotedPrefix(rest)
+		if err != nil {
+			return "", "", 0, false
+		}
+		unquoted, err := strconv.Unquote(quoted)
+		if err != nil || unquoted == "" {
+			return "", "", 0, false
+		}
+		after := rest[len(quoted):]
+		if after == "" {
+			return unquoted, "", 0, true
+		}
+		r, _ := utf8.DecodeRuneInString(after)
+		if !unicode.IsSpace(r) {
+			return "", "", 0, false
+		}
+		trimmedAfter := strings.TrimLeftFunc(after, unicode.IsSpace)
+		ws := len(after) - len(trimmedAfter)
+		arg = strings.TrimSpace(trimmedAfter)
+		if arg == "" {
+			return unquoted, "", 0, true
+		}
+		return unquoted, arg, len(quoted) + ws, true
+	}
+	idx := strings.IndexFunc(rest, unicode.IsSpace)
+	if idx < 0 {
+		return rest, "", 0, true
+	}
+	after := rest[idx:]
+	trimmedAfter := strings.TrimLeftFunc(after, unicode.IsSpace)
+	ws := len(after) - len(trimmedAfter)
+	arg = strings.TrimSpace(trimmedAfter)
+	if arg == "" {
+		return rest[:idx], "", 0, true
+	}
+	return rest[:idx], arg, idx + ws, true
 }
 
 func validateDerivedFuncName(def *templateDef, diags *diagCollector) {

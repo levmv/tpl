@@ -19,6 +19,7 @@ import (
 type compiledFunc struct {
 	def       *templateDef
 	paramType types.Type // nil for @data none / no-arg partial
+	isLayout  bool       // true for layout templates taking an extra body func()
 	body      string     // formatted indented body statements
 }
 
@@ -27,6 +28,7 @@ type partialBinding struct {
 	hasParam    bool
 	firstSite   CallSite
 	fromDataDir bool
+	invalid     bool // explicit @data failed to resolve; suppress cascade errors
 }
 
 type checker struct {
@@ -50,6 +52,7 @@ type checker struct {
 	runtimeAlias string
 	writerVar    string
 	rootVar      string
+	bodyVar      string
 }
 
 func newChecker(lp *loadedPackage, runtimeImport string, byName map[string]*templateDef, order []*templateDef, diags *diagCollector) *checker {
@@ -77,6 +80,7 @@ func newChecker(lp *loadedPackage, runtimeImport string, byName map[string]*temp
 	}
 	writerVar := pickParamName("tw", paramAvoid)
 	rootVar := pickParamName("p", paramAvoid)
+	bodyVar := pickParamName("body", paramAvoid)
 	return &checker{
 		lp:            lp,
 		runtimeImport: runtimeImport,
@@ -93,6 +97,7 @@ func newChecker(lp *loadedPackage, runtimeImport string, byName map[string]*temp
 		runtimeAlias:  runtimeAlias,
 		writerVar:     writerVar,
 		rootVar:       rootVar,
+		bodyVar:       bodyVar,
 	}
 }
 
@@ -116,9 +121,28 @@ func pickParamName(base string, avoid map[string]bool) string {
 }
 
 func (c *checker) run() []*compiledFunc {
-	// Step 1: resolve and lock all entrypoint @data types and enqueue them.
+	// Step 1: resolve and lock all entrypoint @data types (and explicit @data
+	// on layout templates) and enqueue entrypoints.
 	entryCount := 0
 	for _, def := range c.order {
+		if def.HasContent {
+			if def.HasDataDir {
+				paramType, hasParam, ok := c.resolveEntryDataType(def)
+				if !ok {
+					c.bindings[def.Name] = &partialBinding{
+						fromDataDir: true,
+						invalid:     true,
+					}
+					continue
+				}
+				c.bindings[def.Name] = &partialBinding{
+					paramType:   paramType,
+					hasParam:    hasParam,
+					fromDataDir: true,
+				}
+			}
+			continue
+		}
 		if !def.IsEntry {
 			continue
 		}
@@ -171,9 +195,17 @@ func (c *checker) run() []*compiledFunc {
 	})
 	for _, cf := range compiledList {
 		if prev, exists := seenGoFuncs[cf.def.GoFuncName]; exists {
+			var hint string
+			if cf.def.HasContent || prev.HasContent {
+				hint = "rename one of the templates and update its @layout references"
+			} else if cf.def.IsEntry || prev.IsEntry {
+				hint = "rename one of the templates or use {{/* @func UniqueName */}}"
+			} else {
+				hint = "rename one of the templates"
+			}
 			c.diags.add(cf.def, cf.def.Root.Position(), 1,
 				fmt.Sprintf("generated function name %q conflicts with template %q in %s", cf.def.GoFuncName, prev.Name, c.diags.relPath(prev.File)),
-				"rename one of the templates or use {{/* @func UniqueName */}}")
+				hint)
 			continue
 		}
 		seenGoFuncs[cf.def.GoFuncName] = cf.def
@@ -194,9 +226,15 @@ func (c *checker) run() []*compiledFunc {
 func (c *checker) checkGoNameCollision(def *templateDef) {
 	if c.lp.recvType != nil {
 		if _, ok := types.LookupSelection(c.lp.recvType, true, c.lp.pkg, def.GoFuncName); ok {
+			hint := fmt.Sprintf("use {{/* @func Render%s */}} to choose another name", def.GoFuncName)
+			if def.HasContent {
+				hint = fmt.Sprintf("rename layout %q (and update @layout references) or rename %s", def.Name, def.GoFuncName)
+			} else if !def.IsEntry {
+				hint = fmt.Sprintf("rename template %q or rename %s", def.Name, def.GoFuncName)
+			}
 			c.diags.add(def, def.Root.Position(), 1,
 				fmt.Sprintf("generated method %q conflicts with existing member on %s", def.GoFuncName, c.displayType(c.lp.recvType)),
-				fmt.Sprintf("use {{/* @func Render%s */}} to choose another name", def.GoFuncName))
+				hint)
 		}
 		return
 	}
@@ -219,9 +257,15 @@ func (c *checker) checkGoNameCollision(def *templateDef) {
 		return
 	}
 	if obj := c.lp.pkg.Scope().Lookup(def.GoFuncName); obj != nil {
+		hint := fmt.Sprintf("rename the declaration (e.g. %sData) or add {{/* @func Render%s */}}", def.GoFuncName, def.GoFuncName)
+		if def.HasContent {
+			hint = fmt.Sprintf("rename layout %q (and update @layout references) or rename %s", def.Name, def.GoFuncName)
+		} else if !def.IsEntry {
+			hint = fmt.Sprintf("rename template %q or rename %s", def.Name, def.GoFuncName)
+		}
 		c.diags.add(def, def.Root.Position(), 1,
 			fmt.Sprintf("generated function %q conflicts with existing declaration in package %s", def.GoFuncName, c.lp.pkgName),
-			fmt.Sprintf("rename the declaration (e.g. %sData) or add {{/* @func Render%s */}}", def.GoFuncName, def.GoFuncName))
+			hint)
 	}
 }
 
@@ -287,6 +331,9 @@ func (c *checker) checkTemplate(def *templateDef) {
 		c.rootVar:      true,
 		c.lp.recvName:  true,
 	}
+	if def.HasContent {
+		usedNames[c.bodyVar] = true
+	}
 	// Reserve all package-level names, generated template function names, and
 	// known import aliases so generated loop/temp variables never shadow helpers,
 	// sibling template renderers, or imported packages.
@@ -309,11 +356,16 @@ func (c *checker) checkTemplate(def *templateDef) {
 	}
 
 	sc := newScope(rootVal, rootVal)
-	fb.emitList(def.Root, sc)
+	if def.LayoutName != "" {
+		fb.emitLayoutWrapper(sc)
+	} else {
+		fb.emitList(def.Root, sc)
+	}
 
 	c.compiled[def.Name] = &compiledFunc{
 		def:       def,
 		paramType: bind.paramType,
+		isLayout:  def.HasContent,
 		body:      fb.buf.String(),
 	}
 }
@@ -336,7 +388,7 @@ func (c *checker) typeString(t types.Type) string {
 			scopeConflict := c.lp.pkg.Scope().Lookup(alias) != nil ||
 				types.Universe.Lookup(alias) != nil ||
 				c.genFuncNames[alias] ||
-				alias == c.runtimeAlias || alias == c.writerVar || alias == c.rootVar || alias == c.lp.recvName
+				alias == c.runtimeAlias || alias == c.writerVar || alias == c.rootVar || alias == c.bodyVar || alias == c.lp.recvName
 			if (!taken || existing == p.Path()) && !scopeConflict {
 				break
 			}
@@ -507,7 +559,9 @@ func (fb *funcBuilder) emitList(list *parse.ListNode, sc scope) {
 				fb.line("%s.Raw(%q)", fb.c.writerVar, string(n.Text))
 			}
 		case *parse.CommentNode:
-			// Directives and template comments produce no runtime code.
+			if fb.def.HasContent && n == fb.def.ContentNode {
+				fb.line("%s()", fb.c.bodyVar)
+			}
 		case *parse.ActionNode:
 			if n.Pipe != nil && len(n.Pipe.Decl) > 0 {
 				var goName string
@@ -796,7 +850,7 @@ func (fb *funcBuilder) emitWith(n *parse.WithNode, sc scope) {
 			fb.emitList(n.ElseList, sc)
 			return
 		}
-		cond, condOK := fb.truthinessExpr(n.Pipe.Position(), existing.val)
+		cond, condOK := fb.truthinessExprHint(n.Pipe.Position(), existing.val, withStructHint(n.Pipe))
 		if !condOK {
 			fb.emitList(n.List, sc.withDot(existing.val))
 			fb.emitList(n.ElseList, sc)
@@ -844,7 +898,7 @@ func (fb *funcBuilder) emitWith(n *parse.WithNode, sc scope) {
 		isPtrVar:    val.isPtrVar,
 		addressable: true,
 	}
-	cond, condOK := fb.truthinessExpr(n.Pipe.Position(), tmpVal)
+	cond, condOK := fb.truthinessExprHint(n.Pipe.Position(), tmpVal, withStructHint(n.Pipe))
 	if !condOK {
 		fb.emitList(n.List, sc.withDot(val))
 		fb.emitList(n.ElseList, sc)
@@ -1206,10 +1260,174 @@ func (fb *funcBuilder) emitRange(n *parse.RangeNode, sc scope) {
 	}
 }
 
+func (fb *funcBuilder) emitLayoutWrapper(sc scope) {
+	layout, exists := fb.c.byName[fb.def.LayoutName]
+	if !exists {
+		fb.c.diags.add(fb.def, fb.def.LayoutPos, 7,
+			fmt.Sprintf("layout template %q is not defined", fb.def.LayoutName),
+			"define a layout template containing {{/* @content */}}")
+		fb.emitList(fb.def.Root, sc)
+		return
+	}
+	if !layout.HasContent {
+		fb.c.diags.add(fb.def, fb.def.LayoutPos, 7,
+			fmt.Sprintf("template %q is not a layout (missing {{/* @content */}} marker)", fb.def.LayoutName),
+			"add {{/* @content */}} to the layout template or call it with {{template}}")
+		fb.emitList(fb.def.Root, sc)
+		return
+	}
+	if layout.Mode != fb.def.Mode {
+		fb.c.diags.add(fb.def, fb.def.LayoutPos, 7,
+			fmt.Sprintf("cannot use %s layout %q from %s template %q", layout.Mode, fb.def.LayoutName, fb.def.Mode, fb.def.Name),
+			"keep HTML and text templates separate; only use layouts of the same mode")
+		fb.emitList(fb.def.Root, sc)
+		return
+	}
+
+	line, col, _ := posToLineCol(fb.def.Source, int(fb.def.LayoutPos))
+	site := CallSite{
+		File:       fb.c.diags.relPath(fb.def.File),
+		Line:       line,
+		Col:        col,
+		CallerName: fb.def.Name,
+	}
+	fb.c.callSites[layout.Name] = append(fb.c.callSites[layout.Name], site)
+
+	hasArg := fb.def.LayoutArg != ""
+	var argVal exprVal
+	if hasArg {
+		pipe, err := parseLayoutArgPipe(fb.def.LayoutArg)
+		if err != nil {
+			fb.c.diags.add(fb.def, fb.def.LayoutArgPos, len(fb.def.LayoutArg),
+				fmt.Sprintf("invalid @layout argument %q: %v", fb.def.LayoutArg, err),
+				"example: {{/* @layout base .BaseData */}}")
+			fb.emitList(fb.def.Root, sc)
+			return
+		}
+		fb.c.diags.hasPosMap = true
+		fb.c.diags.posBase = fb.def.LayoutArgPos
+		fb.c.diags.posSub = parse.Pos(len(layoutArgPrefix))
+		var ok bool
+		argVal, ok = fb.evalValuePipe(pipe, sc, false)
+		fb.c.diags.hasPosMap = false
+		if !ok {
+			fb.emitList(fb.def.Root, sc)
+			return
+		}
+	}
+
+	bind, locked := fb.c.bindings[layout.Name]
+	if locked && bind.invalid {
+		fb.emitList(fb.def.Root, sc)
+		return
+	}
+	if !locked {
+		var paramType types.Type
+		if hasArg {
+			if argVal.isNil {
+				fb.c.diags.add(fb.def, fb.def.LayoutArgPos, len(fb.def.LayoutArg),
+					fmt.Sprintf("cannot infer parameter type for layout %q from untyped nil", layout.Name),
+					fmt.Sprintf("add {{/* @data *YourType */}} to layout %q or pass a typed value", layout.Name))
+				fb.emitList(fb.def.Root, sc)
+				return
+			}
+			paramType = defaultPartialParamType(argVal.typ)
+			if argVal.constVal != nil && !constRepresentable(argVal.constVal, paramType) {
+				fb.c.diags.add(fb.def, fb.def.LayoutArgPos, len(fb.def.LayoutArg),
+					fmt.Sprintf("constant %s overflows %s", argVal.goExpr, fb.c.displayType(paramType)), "")
+				fb.emitList(fb.def.Root, sc)
+				return
+			}
+		}
+		bind = &partialBinding{
+			paramType: paramType,
+			hasParam:  hasArg,
+			firstSite: site,
+		}
+		fb.c.bindings[layout.Name] = bind
+	}
+	fb.c.enqueue(layout)
+
+	callPrefix := layout.GoFuncName
+	if fb.c.lp.recvName != "" {
+		callPrefix = fb.c.lp.recvName + "." + layout.GoFuncName
+	}
+
+	if !bind.hasParam {
+		if hasArg {
+			fb.c.diags.add(fb.def, fb.def.LayoutArgPos, len(fb.def.LayoutArg),
+				fmt.Sprintf("layout %q expects no data argument, got %s", layout.Name, fb.c.displayType(argVal.typ)),
+				fmt.Sprintf("use {{/* @layout %s */}} without an argument", formatLayoutNameHint(layout.Name)))
+			fb.emitList(fb.def.Root, sc)
+			return
+		}
+		fb.line("%s(%s, func() {", callPrefix, fb.c.writerVar)
+		fb.indent++
+		fb.emitList(fb.def.Root, sc)
+		fb.indent--
+		fb.line("})")
+		return
+	}
+
+	if !hasArg {
+		fb.c.diags.add(fb.def, fb.def.LayoutPos, 7,
+			fmt.Sprintf("layout %q requires data of type %s", layout.Name, fb.c.displayType(bind.paramType)),
+			fmt.Sprintf("pass a value of type %s, e.g. {{/* @layout %s .Field */}}", fb.c.displayType(bind.paramType), formatLayoutNameHint(layout.Name)))
+		fb.emitList(fb.def.Root, sc)
+		return
+	}
+
+	argExpr, ok := fb.adaptTargetArg(fb.def.LayoutArgPos, len(fb.def.LayoutArg), "layout", layout, bind, argVal)
+	if !ok {
+		fb.emitList(fb.def.Root, sc)
+		return
+	}
+	fb.line("%s(%s, %s, func() {", callPrefix, fb.c.writerVar, argExpr)
+	fb.indent++
+	fb.emitList(fb.def.Root, sc)
+	fb.indent--
+	fb.line("})")
+}
+
+const layoutArgPrefix = "{{ "
+
+func parseLayoutArgPipe(arg string) (*parse.PipeNode, error) {
+	t := parse.New("layout-arg")
+	t.Mode = parse.SkipFuncCheck
+	treeSet := map[string]*parse.Tree{}
+	if _, err := t.Parse(layoutArgPrefix+arg+" }}", "{{", "}}", treeSet); err != nil {
+		return nil, err
+	}
+	if t.Root == nil || len(t.Root.Nodes) != 1 {
+		return nil, fmt.Errorf("expected a single template expression")
+	}
+	act, ok := t.Root.Nodes[0].(*parse.ActionNode)
+	if !ok || act.Pipe == nil || len(act.Pipe.Cmds) == 0 {
+		return nil, fmt.Errorf("expected a single template expression")
+	}
+	if len(act.Pipe.Decl) > 0 {
+		return nil, fmt.Errorf("variable declaration or assignment is not supported in @layout argument")
+	}
+	return act.Pipe, nil
+}
+
+func formatLayoutNameHint(name string) string {
+	if strings.ContainsAny(name, " \t\n\r\"") {
+		return strconv.Quote(name)
+	}
+	return name
+}
+
 func (fb *funcBuilder) emitTemplateCall(n *parse.TemplateNode, sc scope) {
 	callee, exists := fb.c.byName[n.Name]
 	if !exists {
 		fb.c.diags.add(fb.def, n.Position(), len(n.Name)+2, fmt.Sprintf("template %q is not defined", n.Name), "")
+		return
+	}
+	if callee.HasContent {
+		fb.c.diags.add(fb.def, n.Position(), len(n.Name)+2,
+			fmt.Sprintf("layout %q cannot be called with {{template}}", n.Name),
+			fmt.Sprintf("use {{/* @layout %s ... */}} at the top of the page template instead", formatLayoutNameHint(n.Name)))
 		return
 	}
 	if callee.Mode != fb.def.Mode {
@@ -1297,23 +1515,24 @@ func (fb *funcBuilder) emitTemplateCall(n *parse.TemplateNode, sc scope) {
 	}
 
 	// Enforce T / *T call-site conversion rules.
-	argExpr, ok := fb.adaptTemplateArg(n, bind, argVal)
+	argExpr, ok := fb.adaptTargetArg(n.Position(), len(n.Name)+2, "template", callee, bind, argVal)
 	if !ok {
 		return
 	}
 	fb.line("%s(%s, %s)", callPrefix, fb.c.writerVar, argExpr)
 }
 
-func (fb *funcBuilder) adaptTemplateArg(n *parse.TemplateNode, bind *partialBinding, arg exprVal) (string, bool) {
+func (fb *funcBuilder) adaptTargetArg(pos parse.Pos, caretLen int, targetKind string, target *templateDef, bind *partialBinding, arg exprVal) (string, bool) {
 	want := bind.paramType
 	got := arg.typ
+	name := target.Name
 
 	// Case 1: exact match or Go assignability (with trusted-type and constant checks).
 	if fb.c.canAssignValue(arg, want) {
 		return arg.valExpr(), true
 	}
 
-	// Case 2: partial expects *T and caller passed semantic T.
+	// Case 2: target expects *T and caller passed semantic T.
 	if wantPtr, ok := types.Unalias(want).(*types.Pointer); ok && types.Identical(got, wantPtr.Elem()) {
 		if arg.isPtrVar {
 			return arg.goExpr, true
@@ -1321,26 +1540,34 @@ func (fb *funcBuilder) adaptTemplateArg(n *parse.TemplateNode, bind *partialBind
 		if arg.addressable {
 			return "&" + arg.goExpr, true
 		}
-		return fb.newExpr(n.Position(), arg.valExpr())
+		return fb.newExpr(pos, arg.valExpr())
 	}
 
 	// Case 3: explicit @data T and caller passed real *T -> reject.
 	if gotPtr, ok := types.Unalias(got).(*types.Pointer); ok && types.Identical(gotPtr.Elem(), want) {
-		fb.c.diags.add(fb.def, n.Position(), len(n.Name)+2,
-			fmt.Sprintf("template %q expects value %s, got pointer %s", n.Name, fb.c.displayType(want), fb.c.displayType(got)),
-			"align the template @data type to a pointer or pass a value")
+		fb.c.diags.add(fb.def, pos, caretLen,
+			fmt.Sprintf("%s %q expects value %s, got pointer %s", targetKind, name, fb.c.displayType(want), fb.c.displayType(got)),
+			fmt.Sprintf("align the %s @data type to a pointer or pass a value", targetKind))
 		return "", false
 	}
 
 	var hint string
 	if bind.fromDataDir {
-		hint = fmt.Sprintf("template %q declares @data %s; pass a matching field explicitly", n.Name, fb.c.displayType(want))
+		hint = fmt.Sprintf("%s %q declares @data %s; pass a matching field explicitly", targetKind, name, fb.c.displayType(want))
+	} else if !treeUsesData(target.Root) {
+		if targetKind == "layout" {
+			hint = fmt.Sprintf("layout %q does not use its data; use {{/* @layout %s */}} without an argument at all call sites",
+				name, formatLayoutNameHint(name))
+		} else {
+			hint = fmt.Sprintf("template %q does not use its data; call {{template %q}} without an argument at all call sites",
+				name, name)
+		}
 	} else {
 		hint = fmt.Sprintf("first called with %s at %s:%d; pass a common field (e.g. .Page or .Base) explicitly",
 			fb.c.displayType(want), bind.firstSite.File, bind.firstSite.Line)
 	}
-	fb.c.diags.add(fb.def, n.Position(), len(n.Name)+2,
-		fb.assignErrorMsg(arg, want, fmt.Sprintf("template %q expects %s, got %s", n.Name, fb.c.displayType(want), fb.c.displayType(got))),
+	fb.c.diags.add(fb.def, pos, caretLen,
+		fb.assignErrorMsg(arg, want, fmt.Sprintf("%s %q expects %s, got %s", targetKind, name, fb.c.displayType(want), fb.c.displayType(got))),
 		hint)
 	return "", false
 }
@@ -2018,6 +2245,10 @@ func (fb *funcBuilder) evalBoolArg(node parse.Node, sc scope) (string, bool) {
 }
 
 func (fb *funcBuilder) truthinessExpr(pos parse.Pos, val exprVal) (string, bool) {
+	return fb.truthinessExprHint(pos, val, "")
+}
+
+func (fb *funcBuilder) truthinessExprHint(pos parse.Pos, val exprVal, structHint string) (string, bool) {
 	if !val.valid() {
 		return "", false
 	}
@@ -2041,13 +2272,42 @@ func (fb *funcBuilder) truthinessExpr(pos parse.Pos, val exprVal) (string, bool)
 	case *types.Pointer, *types.Interface, *types.Signature:
 		return expr + " != nil", true
 	case *types.Struct:
+		hint := structHint
+		if hint == "" {
+			hint = "check a specific field (e.g. .Field.URL) or use a pointer"
+		}
 		fb.c.diags.add(fb.def, pos, 1,
 			fmt.Sprintf("struct value of type %s cannot be used as a condition", fb.c.displayType(val.typ)),
-			"check a specific field (e.g. .Field.URL) or use a pointer")
+			hint)
 		return "", false
 	}
 	fb.c.diags.add(fb.def, pos, 1, fmt.Sprintf("type %s cannot be used as a boolean condition", fb.c.displayType(val.typ)), "")
 	return "", false
+}
+
+func withStructHint(pipe *parse.PipeNode) string {
+	varName := "$x"
+	expr := "..."
+	op := ":="
+	if pipe != nil {
+		if len(pipe.Decl) == 1 && len(pipe.Decl[0].Ident) > 0 {
+			varName = pipe.Decl[0].Ident[0]
+		}
+		if pipe.IsAssign {
+			op = "="
+		}
+		if len(pipe.Cmds) > 0 {
+			parts := make([]string, 0, len(pipe.Cmds))
+			for _, cmd := range pipe.Cmds {
+				parts = append(parts, cmd.String())
+			}
+			cand := strings.TrimSpace(strings.Join(parts, " | "))
+			if cand != "" && !strings.ContainsAny(cand, "\n\r") && len(cand) <= 60 {
+				expr = cand
+			}
+		}
+	}
+	return fmt.Sprintf("to bind a value, use {{%s %s %s}} and refer to its fields as {{%s.Field}}", varName, op, expr, varName)
 }
 
 // --- Typed output writing (HTML5 ActionKind x Go type) ---
@@ -2854,6 +3114,66 @@ func argUsesDot(node parse.Node) bool {
 		return argUsesDot(x.Node)
 	case *parse.PipeNode:
 		return pipeUsesDot(x)
+	default:
+		return false
+	}
+}
+
+func treeUsesData(list *parse.ListNode) bool {
+	return listUsesDot(list) || listUsesRoot(list)
+}
+
+func listUsesRoot(list *parse.ListNode) bool {
+	if list == nil {
+		return false
+	}
+	for _, n := range list.Nodes {
+		if nodeUsesRoot(n) {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeUsesRoot(node parse.Node) bool {
+	switch n := node.(type) {
+	case *parse.ActionNode:
+		return pipeUsesRoot(n.Pipe)
+	case *parse.IfNode:
+		return pipeUsesRoot(n.Pipe) || listUsesRoot(n.List) || listUsesRoot(n.ElseList)
+	case *parse.WithNode:
+		return pipeUsesRoot(n.Pipe) || listUsesRoot(n.List) || listUsesRoot(n.ElseList)
+	case *parse.RangeNode:
+		return pipeUsesRoot(n.Pipe) || listUsesRoot(n.List) || listUsesRoot(n.ElseList)
+	case *parse.TemplateNode:
+		return pipeUsesRoot(n.Pipe)
+	default:
+		return false
+	}
+}
+
+func pipeUsesRoot(pipe *parse.PipeNode) bool {
+	if pipe == nil {
+		return false
+	}
+	for _, cmd := range pipe.Cmds {
+		for _, arg := range cmd.Args {
+			if argUsesRoot(arg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func argUsesRoot(node parse.Node) bool {
+	switch x := node.(type) {
+	case *parse.VariableNode:
+		return len(x.Ident) > 0 && x.Ident[0] == "$"
+	case *parse.ChainNode:
+		return argUsesRoot(x.Node)
+	case *parse.PipeNode:
+		return pipeUsesRoot(x)
 	default:
 		return false
 	}

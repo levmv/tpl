@@ -363,6 +363,11 @@ func (s *scanner) walkNode(node parse.Node, st state) state {
 		}
 		return st
 	case *parse.CommentNode:
+		if isContentMarkerComment(n.Text) && st.kind != stateText {
+			s.addError(n.Position(),
+				fmt.Sprintf("@content marker is only allowed in HTML text context, not in %s", st.describe()),
+				"move {{/* @content */}} into HTML text context")
+		}
 		return st
 	default:
 		return st
@@ -1161,6 +1166,19 @@ func isTagNameByte(c byte) bool {
 
 func isAttrNameByte(c byte) bool {
 	return isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':' || c == '.'
+}
+
+func isContentMarkerComment(text string) bool {
+	body := strings.TrimSpace(text)
+	body = strings.TrimPrefix(body, "/*")
+	body = strings.TrimSuffix(body, "*/")
+	for line := range strings.SplitSeq(body, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) > 0 && fields[0] == "@content" {
+			return true
+		}
+	}
+	return false
 }
 
 // hasNonJSONWhitespace reports whether s contains any byte outside RFC 8259

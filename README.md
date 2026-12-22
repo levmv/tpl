@@ -86,7 +86,7 @@ templates/search.html:5:27: type Result has no field or method Description
 
 Add `templates/profile.html` and a `ProfilePage` type in the same Go package, run `go generate`, and call `Profile`. There is no template registry to maintain.
 
-To share a search result between pages, move the `<li>` into `templates/_result.html` (files starting with `_` contain partials only) and replace it with `{{template "result-row" .}}` inside the loop:
+To share a search result between pages, move the `<li>` into `templates/_result.html` and replace it with `{{template "result-row" .}}` inside the loop:
 
 ```html
 {{define "result-row" -}}
@@ -99,11 +99,53 @@ To share a search result between pages, move the `<li>` into `templates/_result.
 
 The generator infers the parameter type of `result-row` from the call site (recursive partials are supported too). Every caller must pass compatible data; for a shared header, pass a common field such as `{{template "header" .Header}}`.
 
+A file containing only `{{define}}` blocks can have any name, such as `menu.html`. Use a leading `_` to catch stray text outside those blocks.
+
 Want to render a single row directly from an HTTP handler? Add `{{/* @data *Result */}}` right inside the `define` block to export `ResultRow`, then call `tpl.RenderString(ResultRow, &result)`.
 
-At the top of any page or `define` block:
+To customize a generated page function, put these directives at the top of the template:
 - `{{/* @data *View */}}` picks an explicit Go type (also supports value types, slices, `pkg.Type`, or `{{/* @data none */}}` for static templates with no data).
 - `{{/* @func ShowProfile */}}` overrides the generated Go function or method name (inside a `define` block, `@func` requires `@data`).
+
+### Share a page layout
+
+Define a layout template in `templates/base.html` with a single `{{/* @content */}}` marker:
+
+```html
+{{define "base" -}}
+<!doctype html>
+<html>
+<head><title>{{.Title}}</title></head>
+<body>
+  <main>{{/* @content */}}</main>
+</body>
+</html>
+{{- end}}
+```
+
+Add a shared `PageBase` to the earlier `SearchPage` and set `page.Base.Title = "Search"` before rendering:
+
+```go
+type PageBase struct{ Title string }
+
+type SearchPage struct {
+	Base    PageBase
+	Results []Result
+}
+```
+
+Then attach the layout at the top of `templates/search.html` with `@layout`:
+
+```html
+{{/* @layout base .Base */ -}}
+<ul>
+  ...
+</ul>
+```
+
+`Search` now renders the full document. The layout receives `.Base` (omit the argument for a layout with no data, or add `@data` on the layout to fix its type). In the page body, `$` refers to the page and `.` starts there too; only `.` changes inside `range` and `with`.
+
+In HTML, place `@content` in text between tags and keep it outside `range`. Inside `if` or `with`, the page body runs only when that branch runs.
 
 ## Render an HTTP response
 
@@ -128,9 +170,10 @@ Use `tw.Bytes()` before the next write, flush, reset, or release, or `tw.String(
 
 `tpl` compiles a typed subset of `html/template` and `text/template`, including `if`, `with`, `range`, `else`, local variables (`:=` and `=`), pipelines, comparisons, `len`, `index`, methods with arguments, and named templates.
 
-- Loop over slices or arrays. For a map, prepare a sorted slice in Go. With `range $x = ...`, `$x` keeps its previous value when the slice is empty.
+- Loop over slices or arrays. For a map, prepare a sorted slice in Go.
 - Use `with` for optional struct pointers (dereferencing a nil pointer in a field chain like `.Parent.Year` panics as in Go); for a struct value, test a specific field.
 - Print pointers to strings, numbers, and booleans directly. For example, `value="{{.Year}}"` gives `value=""` for a nil `*int` and `value="0"` for a pointer to zero. Conditions and helpers still receive the pointer: with a pointer to `false`, `{{with .Flag}}{{.}}{{end}}` prints `false`.
+- Replace `{{printf "%.5f" .Percent}}` with a Go helper such as `{{formatPercent .Percent}}`.
 - Use `and` and `or` in boolean conditions; use `if` / `else` or a Go helper for fallback values. (`not` works both in conditions and as a `bool` expression.)
 
 ### Helpers
@@ -160,7 +203,7 @@ Pass ordinary strings and byte slices as data; the generator chooses escaping fr
 
 | What you have | How to write it |
 |---|---|
-| A raw path segment, query value, or fragment | `href="/posts/{{.Slug}}"`, `href="/search?q={{.Query}}"`, or `href="/docs#{{.Section}}"`. Pass the unencoded value. |
+| A raw path segment, query value, or fragment | `href="/posts/{{.Slug}}"`, `href="/search?q={{.Query}}"`, or `href="/docs#{{.Section}}"`. Pass the unencoded value (no `urlquery` needed). |
 | A complete URL | `href="{{.URL}}"`. Build complete `mailto:` and `tel:` URLs in Go. Unsafe schemes render as `#ZgotmplZ`. |
 | An optional attribute | `<option{{if .Selected}} selected{{end}}>` |
 | A high-resolution image URL | `srcset="{{.RetinaURL}} 2x"`. Keep the descriptor static in the template. An empty or nil URL renders as `#ZgotmplZ`. |
@@ -184,7 +227,7 @@ htmlBody := tpl.RenderString(OrderHtml, &order)
 textBody := tpl.RenderString(OrderText, &order)
 ```
 
-`-text` writes strings and byte slices verbatim (for XML or RSS feeds, handle XML escaping in your helpers). Keep HTML and text files separate; a template can only call fragments of the same mode.
+`-text` writes strings and byte slices verbatim (for XML or RSS feeds, handle XML escaping in your helpers). Keep HTML and text files separate; layouts and fragments must use the same mode as the calling template.
 
 ## Regenerate and check
 
@@ -192,7 +235,7 @@ Run `go generate ./...` after editing templates, models, or helpers. `go build` 
 
 Paths are relative to the package containing the directive. By default, `tplgen` reads `./templates` if it exists, otherwise the current directory; passing `-templates` or `-text` replaces that default.
 
-- `-templates` — HTML file, glob, or directory (non-recursive; directories include `.html` and `.tmpl`). Repeatable.
+- `-templates` — HTML file, glob, or directory (non-recursive; directories include `.html` and `.tmpl`). Repeat for multiple paths, e.g. `-templates templates -templates templates/partials`.
 - `-text` — plain-text file, glob, or directory (non-recursive; directories include `.txt`, `.xml`, and `.tmpl`). Repeatable.
 - `-out` — output Go file (default `templates_gen.go`).
 - `-recv` — optional method receiver (e.g. `"t *Templates"`).

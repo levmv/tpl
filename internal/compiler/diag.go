@@ -102,9 +102,12 @@ func (ds Diagnostics) Error() string {
 }
 
 type diagCollector struct {
-	rootDir string
-	diags   []Diagnostic
-	seen    map[diagKey]bool
+	rootDir   string
+	diags     []Diagnostic
+	seen      map[diagKey]bool
+	hasPosMap bool
+	posBase   parse.Pos
+	posSub    parse.Pos
 }
 
 type diagKey struct {
@@ -131,6 +134,13 @@ func (c *diagCollector) relPath(path string) string {
 }
 
 func (c *diagCollector) add(tpl *templateDef, pos parse.Pos, caretLen int, msg, hint string) {
+	if c.hasPosMap {
+		if pos >= c.posSub {
+			pos = c.posBase + (pos - c.posSub)
+		} else {
+			pos = c.posBase
+		}
+	}
 	var file, srcLine string
 	var line, col int
 	tplName := ""

@@ -30,6 +30,9 @@ func generateSource(c *checker, funcs []*compiledFunc, generatedBy string) ([]by
 		if cf.paramType != nil {
 			fmt.Fprintf(&sig, ", %s %s", c.rootVar, c.typeString(cf.paramType))
 		}
+		if cf.isLayout {
+			fmt.Fprintf(&sig, ", %s func()", c.bodyVar)
+		}
 		sig.WriteString(")")
 		rendered = append(rendered, renderedFunc{
 			sig:  sig.String(),
