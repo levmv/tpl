@@ -2105,7 +2105,48 @@ func (c *checker) classifyType(t types.Type) valueClass {
 	return clsUnsupported
 }
 
+func (c *checker) scalarPtrElem(t types.Type) (types.Type, bool) {
+	ptr, ok := t.Underlying().(*types.Pointer)
+	if !ok {
+		return nil, false
+	}
+	elem := ptr.Elem()
+	switch c.classifyType(elem) {
+	case clsString, clsInt, clsUint, clsFloat, clsBool:
+		return elem, true
+	}
+	return nil, false
+}
+
+func (fb *funcBuilder) emitScalarPtr(val exprVal, elemType types.Type, writeNonNil func(exprVal), writeNil func()) {
+	expr := val.valExpr()
+	ptrExpr := expr
+	if isBareIdent(expr) {
+		fb.line("if %s != nil {", ptrExpr)
+	} else {
+		vName := fb.freshName("v")
+		ptrExpr = vName
+		fb.line("if %s := %s; %s != nil {", vName, expr, vName)
+	}
+	fb.indent++
+	writeNonNil(exprVal{goExpr: "*" + ptrExpr, typ: elemType})
+	fb.indent--
+	if writeNil != nil {
+		fb.line("} else {")
+		fb.indent++
+		writeNil()
+		fb.indent--
+	}
+	fb.line("}")
+}
+
 func (fb *funcBuilder) emitTextWrite(pos parse.Pos, val exprVal) {
+	if elemType, ok := fb.c.scalarPtrElem(val.typ); ok {
+		fb.emitScalarPtr(val, elemType, func(deref exprVal) {
+			fb.emitTextWrite(pos, deref)
+		}, nil)
+		return
+	}
 	cls := fb.c.classifyType(val.typ)
 	if val.isUntyped && val.constVal != nil {
 		var targetType types.Type
@@ -2152,6 +2193,22 @@ func (fb *funcBuilder) emitTextWrite(pos parse.Pos, val exprVal) {
 }
 
 func (fb *funcBuilder) emitTypedWrite(pos parse.Pos, kind htmlctx.ActionKind, val exprVal) {
+	if elemType, ok := fb.c.scalarPtrElem(val.typ); ok {
+		var nilFallback func()
+		if kind == htmlctx.ActionSrcSetURL {
+			nilFallback = func() {
+				fb.line(`%s.SrcSetURL("")`, fb.c.writerVar)
+			}
+		}
+		fb.emitScalarPtr(val, elemType, func(deref exprVal) {
+			fb.emitTypedValue(pos, kind, deref, val.typ)
+		}, nilFallback)
+		return
+	}
+	fb.emitTypedValue(pos, kind, val, val.typ)
+}
+
+func (fb *funcBuilder) emitTypedValue(pos parse.Pos, kind htmlctx.ActionKind, val exprVal, origType types.Type) {
 	cls := fb.c.classifyType(val.typ)
 	if val.isUntyped && val.constVal != nil {
 		var targetType types.Type
@@ -2172,7 +2229,7 @@ func (fb *funcBuilder) emitTypedWrite(pos parse.Pos, kind htmlctx.ActionKind, va
 
 	if cls == clsUnsupported {
 		fb.c.diags.add(fb.def, pos, 1,
-			fmt.Sprintf("cannot render value of type %s directly", fb.c.displayType(val.typ)),
+			fmt.Sprintf("cannot render value of type %s directly", fb.c.displayType(origType)),
 			"select a string, []byte, numeric, bool, or trusted field/method")
 		return
 	}
@@ -2186,7 +2243,7 @@ func (fb *funcBuilder) emitTypedWrite(pos parse.Pos, kind htmlctx.ActionKind, va
 			fb.line("%s.JSONPtr(%s)", tw, expr)
 		default:
 			fb.c.diags.add(fb.def, pos, 1,
-				fmt.Sprintf("<script type=\"application/json\"> requires tpl.JSON or *tpl.JSON, got %s", fb.c.displayType(val.typ)),
+				fmt.Sprintf("<script type=\"application/json\"> requires tpl.JSON or *tpl.JSON, got %s", fb.c.displayType(origType)),
 				"serialize the data in Go with tpl.MarshalJSON or tpl.RawJSON")
 		}
 		return
@@ -2195,7 +2252,7 @@ func (fb *funcBuilder) emitTypedWrite(pos parse.Pos, kind htmlctx.ActionKind, va
 	// JSON values are forbidden outside <script type="application/json">.
 	if cls == clsJSON || cls == clsJSONPtr {
 		fb.c.diags.add(fb.def, pos, 1,
-			fmt.Sprintf("type %s may only be rendered inside <script type=\"application/json\">", fb.c.displayType(val.typ)), "")
+			fmt.Sprintf("type %s may only be rendered inside <script type=\"application/json\">", fb.c.displayType(origType)), "")
 		return
 	}
 
@@ -2203,7 +2260,7 @@ func (fb *funcBuilder) emitTypedWrite(pos parse.Pos, kind htmlctx.ActionKind, va
 	if cls == clsTrustedHTML || cls == clsTrustedHTMLBytes {
 		if kind != htmlctx.ActionHTML {
 			fb.c.diags.add(fb.def, pos, 1,
-				fmt.Sprintf("trusted HTML type %s is only allowed in HTML text context, not in %s", fb.c.displayType(val.typ), kind),
+				fmt.Sprintf("trusted HTML type %s is only allowed in HTML text context, not in %s", fb.c.displayType(origType), kind),
 				"use a plain string or []byte for attributes, URLs, and RCDATA elements like <textarea>")
 			return
 		}
@@ -2222,7 +2279,7 @@ func (fb *funcBuilder) emitTypedWrite(pos parse.Pos, kind htmlctx.ActionKind, va
 			fb.line("%s.Float(%s)", tw, expr)
 		default:
 			fb.c.diags.add(fb.def, pos, 1,
-				fmt.Sprintf("only numeric Go types are allowed inside style=\"...\", got %s", fb.c.displayType(val.typ)),
+				fmt.Sprintf("only numeric Go types are allowed inside style=\"...\", got %s", fb.c.displayType(origType)),
 				"move dynamic styles to CSS classes instead")
 		}
 		return
@@ -2235,7 +2292,7 @@ func (fb *funcBuilder) emitTypedWrite(pos parse.Pos, kind htmlctx.ActionKind, va
 			fb.line("%s.SrcSetURL(%s)", tw, expr)
 		default:
 			fb.c.diags.add(fb.def, pos, 1,
-				fmt.Sprintf("srcset URL requires string or []byte, got %s", fb.c.displayType(val.typ)), "")
+				fmt.Sprintf("srcset URL requires string or []byte, got %s", fb.c.displayType(origType)), "")
 		}
 		return
 	}
@@ -2247,7 +2304,7 @@ func (fb *funcBuilder) emitTypedWrite(pos parse.Pos, kind htmlctx.ActionKind, va
 			fb.line("%s.URLAttr(%s)", tw, expr)
 		default:
 			fb.c.diags.add(fb.def, pos, 1,
-				fmt.Sprintf("complete URL attribute requires string or []byte, got %s", fb.c.displayType(val.typ)), "")
+				fmt.Sprintf("complete URL attribute requires string or []byte, got %s", fb.c.displayType(origType)), "")
 		}
 		return
 	}
@@ -2645,6 +2702,10 @@ func isOrderedType(t types.Type) bool {
 func isIntegerType(t types.Type) bool {
 	b, ok := t.Underlying().(*types.Basic)
 	return ok && b.Info()&types.IsInteger != 0
+}
+
+func isBareIdent(expr string) bool {
+	return token.IsIdentifier(expr)
 }
 
 func isSimpleExpr(expr string) bool {

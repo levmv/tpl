@@ -3055,3 +3055,245 @@ func TestEmbeddedPointerAddressability(t *testing.T) {
 		t.Fatalf("expected non-addressable method error for embedded value, got: %v", err)
 	}
 }
+
+func TestScalarPointerOutput(t *testing.T) {
+	dir := setupTempModule(t, "example.test/scalarptr", map[string]string{
+		"views/types.go": `package views
+
+import (
+	"fmt"
+	"html/template"
+
+	"github.com/levmv/tpl"
+)
+
+type YearNum int
+type YearPtr *YearNum
+type SafeHTMLPtr *tpl.HTML
+type SlugStr string
+type OptInt = *int
+type IntAlias = int
+type Row struct{ Name string }
+
+type View struct {
+	Year      *int
+	OptYear   OptInt
+	NamedYear *YearNum
+	DefPtr    YearPtr
+	AliasInt  *IntAlias
+	Count     *uint32
+	Lat       *float64
+	Flag      *bool
+	Title     *string
+	Slug      *SlugStr
+	URL       *string
+	RetinaURL *string
+	Width     *int
+	Payload   *tpl.JSON
+
+	// Disallowed pointer targets for direct output:
+	HTMLPtr      *tpl.HTML
+	DefHTMLPtr   SafeHTMLPtr
+	HTMLBytesPtr *tpl.HTMLBytes
+	StdHTMLPtr   *template.HTML
+	BytesPtr     *[]byte
+	RowPtr       *Row
+	DoublePtr    **int
+
+	nextCalls int
+}
+
+func (v *View) NextYear() *int {
+	v.nextCalls++
+	return v.Year
+}
+
+func fmtPtr(n *int) string {
+	if n == nil {
+		return "none"
+	}
+	return fmt.Sprintf("#%d", *n)
+}
+`,
+		"views/page.html": `{{/* @data *View */}}` +
+			`<input value="{{.Year}}">` +
+			`<span>{{with .Year}}{{.}}{{else}}—{{end}}</span>` +
+			`<span>{{with .Year}}{{fmtPtr .}}{{end}}</span>` +
+			`<span>{{with .Flag}}{{.}}{{end}}</span>` +
+			`<p>{{.OptYear}}|{{.NamedYear}}|{{.DefPtr}}|{{.AliasInt}}|{{.Count}}|{{.Title}}|{{.NextYear}}</p>` +
+			`<a href="/posts/{{.Slug}}?lat={{.Lat}}#{{.Title}}">l</a>` +
+			`<a href="{{.URL}}">u</a>` +
+			`<img srcset="{{.RetinaURL}} 2x">` +
+			`<div style="max-width: {{.Width}}px"></div>` +
+			`<script type="application/json">{{.Payload}}</script>`,
+		"views/note.txt": `{{/* @data *View */}}year={{.Year}} title={{.Title}} flag={{.Flag}} lat={{.Lat}}`,
+	})
+
+	viewsDir := filepath.Join(dir, "views")
+	if _, err := compiler.Run(compiler.Config{
+		WorkDir:   viewsDir,
+		Templates: []string{"page.html"},
+		Text:      []string{"note.txt"},
+		Out:       "templates_gen.go",
+	}); err != nil {
+		t.Fatalf("compiler.Run scalarptr: %v", err)
+	}
+	if _, err := compiler.Run(compiler.Config{
+		WorkDir:   viewsDir,
+		Templates: []string{"page.html"},
+		Text:      []string{"note.txt"},
+		Out:       "templates_gen.go",
+		Check:     true,
+	}); err != nil {
+		t.Fatalf("compiler.Run -check scalarptr: %v", err)
+	}
+
+	writeFile(t, filepath.Join(viewsDir, "scalarptr_test.go"), `package views
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/levmv/tpl"
+)
+
+func TestScalarPtrRender(t *testing.T) {
+	// 1. All nil: empty strings everywhere except srcset (#ZgotmplZ) and *tpl.JSON (null).
+	nilView := &View{}
+	gotNil := tpl.RenderString(Page, nilView)
+	wantNil := `+"`"+`<input value=""><span>—</span><span></span><span></span><p>||||||</p><a href="/posts/?lat=#">l</a><a href="">u</a><img srcset="#ZgotmplZ 2x"><div style="max-width: px"></div><script type="application/json">null</script>`+"`"+`
+	if gotNil != wantNil {
+		t.Fatalf("nil HTML:\ngot:  %s\nwant: %s", gotNil, wantNil)
+	}
+	if nilView.nextCalls != 1 {
+		t.Fatalf("NextYear called %d times on nil, want 1", nilView.nextCalls)
+	}
+	if got := tpl.RenderString(Note, nilView); got != "year= title= flag= lat=" {
+		t.Fatalf("nil text = %q", got)
+	}
+
+	// 2. Non-nil zero values: &0 and &false render "0" and "false", with opens branch.
+	zeroInt := 0
+	zeroYear := YearNum(0)
+	zeroAlias := IntAlias(0)
+	zeroUint := uint32(0)
+	zeroLat := 0.0
+	falseFlag := false
+	emptyStr := ""
+	zeroView := &View{
+		Year:      &zeroInt,
+		OptYear:   &zeroInt,
+		NamedYear: &zeroYear,
+		DefPtr:    YearPtr(&zeroYear),
+		AliasInt:  &zeroAlias,
+		Count:     &zeroUint,
+		Lat:       &zeroLat,
+		Flag:      &falseFlag,
+		Title:     &emptyStr,
+		Width:     &zeroInt,
+	}
+	gotZero := tpl.RenderString(Page, zeroView)
+	wantZero := `+"`"+`<input value="0"><span>0</span><span>#0</span><span>false</span><p>0|0|0|0|0||0</p><a href="/posts/?lat=0#">l</a><a href="">u</a><img srcset="#ZgotmplZ 2x"><div style="max-width: 0px"></div><script type="application/json">null</script>`+"`"+`
+	if gotZero != wantZero {
+		t.Fatalf("zero HTML:\ngot:  %s\nwant: %s", gotZero, wantZero)
+	}
+	if zeroView.nextCalls != 1 {
+		t.Fatalf("NextYear called %d times on non-nil, want 1", zeroView.nextCalls)
+	}
+	if got := tpl.RenderString(Note, zeroView); got != "year=0 title= flag=false lat=0" {
+		t.Fatalf("zero text = %q", got)
+	}
+
+	// 3. Populated values with escaping (HTML, URL path, query float exp, fragment, srcset, JSON).
+	year := 2024
+	yn := YearNum(2025)
+	ai := IntAlias(2026)
+	cnt := uint32(7)
+	lat := 1e20
+	flag := true
+	title := "A & B"
+	slug := SlugStr("a/b&c")
+	u := "https://example.test/?x=1&y=2"
+	ret := "/img/r1600x900,q80/p.jpg"
+	w := 800
+	j, err := tpl.MarshalJSON(map[string]int{"y": 2024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	negYear := YearNum(-5)
+	full := &View{
+		Year:      &year,
+		OptYear:   &year,
+		NamedYear: &yn,
+		DefPtr:    YearPtr(&negYear),
+		AliasInt:  &ai,
+		Count:     &cnt,
+		Lat:       &lat,
+		Flag:      &flag,
+		Title:     &title,
+		Slug:      &slug,
+		URL:       &u,
+		RetinaURL: &ret,
+		Width:     &w,
+		Payload:   &j,
+	}
+	wantFull := `+"`"+`<input value="2024"><span>2024</span><span>#2024</span><span>true</span><p>2024|2025|-5|2026|7|A &amp; B|2024</p><a href="/posts/a%2Fb&amp;c?lat=1e%2B20#A%20&amp;%20B">l</a><a href="https://example.test/?x=1&amp;y=2">u</a><img srcset="/img/r1600x900,q80/p.jpg 2x"><div style="max-width: 800px"></div><script type="application/json">{"y":2024}</script>`+"`"+`
+	if got := tpl.RenderString(Page, full); got != wantFull {
+		t.Fatalf("full HTML:\ngot:  %s\nwant: %s", got, wantFull)
+	}
+	var streamBuf bytes.Buffer
+	if err := tpl.WriteStream(&streamBuf, Page, full); err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	if streamBuf.String() != wantFull {
+		t.Fatalf("stream mismatch:\ngot:  %s\nwant: %s", streamBuf.String(), wantFull)
+	}
+	if got := tpl.RenderString(Note, full); got != "year=2024 title=A & B flag=true lat=1e+20" {
+		t.Fatalf("full text = %q", got)
+	}
+}
+`)
+	runGoTest(t, dir)
+
+	// Negative cases: disallowed pointer targets and context mismatches.
+	badCases := []struct {
+		name    string
+		isText  bool
+		tpl     string
+		wantSub string
+	}{
+		{"ptr_tpl_html", false, `{{/* @data *View */}}<div>{{.HTMLPtr}}</div>`, "cannot render value of type *tpl.HTML directly"},
+		{"def_ptr_tpl_html", false, `{{/* @data *View */}}<div>{{.DefHTMLPtr}}</div>`, "cannot render value of type SafeHTMLPtr directly"},
+		{"ptr_tpl_htmlbytes", false, `{{/* @data *View */}}<div>{{.HTMLBytesPtr}}</div>`, "cannot render value of type *tpl.HTMLBytes directly"},
+		{"ptr_std_html", false, `{{/* @data *View */}}<div>{{.StdHTMLPtr}}</div>`, "cannot render value of type *template.HTML directly"},
+		{"ptr_byte_slice", false, `{{/* @data *View */}}<div>{{.BytesPtr}}</div>`, "cannot render value of type *[]byte directly"},
+		{"ptr_struct", false, `{{/* @data *View */}}<div>{{.RowPtr}}</div>`, "cannot render value of type *Row directly"},
+		{"double_ptr_int", false, `{{/* @data *View */}}<div>{{.DoublePtr}}</div>`, "cannot render value of type **int directly"},
+		{"ptr_int_in_url_whole", false, `{{/* @data *View */}}<a href="{{.Year}}">x</a>`, "complete URL attribute requires string or []byte, got *int"},
+		{"ptr_int_in_srcset", false, `{{/* @data *View */}}<img srcset="{{.Year}} 2x">`, "srcset URL requires string or []byte, got *int"},
+		{"ptr_string_in_style", false, `{{/* @data *View */}}<div style="width: {{.Title}}"></div>`, `only numeric Go types are allowed inside style="...", got *string`},
+		{"ptr_int_in_json", false, `{{/* @data *View */}}<script type="application/json">{{.Year}}</script>`, `requires tpl.JSON or *tpl.JSON, got *int`},
+		{"ptr_html_in_text", true, `{{/* @data *View */}}{{.HTMLPtr}}`, "cannot render value of type *tpl.HTML directly"},
+		{"ptr_bytes_in_text", true, `{{/* @data *View */}}{{.BytesPtr}}`, "cannot render value of type *[]byte directly"},
+		{"double_ptr_in_text", true, `{{/* @data *View */}}{{.DoublePtr}}`, "cannot render value of type **int directly"},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := compiler.Config{WorkDir: viewsDir, Out: "templates_gen.go"}
+			if tc.isText {
+				p := filepath.Join(viewsDir, "bad_"+tc.name+".txt")
+				writeFile(t, p, tc.tpl)
+				cfg.Text = []string{p}
+			} else {
+				p := filepath.Join(viewsDir, "bad_"+tc.name+".html")
+				writeFile(t, p, tc.tpl)
+				cfg.Templates = []string{p}
+			}
+			_, err := compiler.Compile(cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantSub)
+			}
+		})
+	}
+}

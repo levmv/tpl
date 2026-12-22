@@ -129,7 +129,8 @@ Use `tw.Bytes()` before the next write, flush, reset, or release, or `tw.String(
 `tpl` compiles a typed subset of `html/template` and `text/template`, including `if`, `with`, `range`, `else`, local variables (`:=` and `=`), pipelines, comparisons, `len`, `index`, methods with arguments, and named templates.
 
 - Loop over slices or arrays. For a map, prepare a sorted slice in Go. With `range $x = ...`, `$x` keeps its previous value when the slice is empty.
-- Use `with` for optional pointers; for a struct value, test a specific field. Dereferencing a nil pointer or indexing out of bounds follows normal Go semantics.
+- Use `with` for optional struct pointers (dereferencing a nil pointer in a field chain like `.Parent.Year` panics as in Go); for a struct value, test a specific field.
+- Print pointers to strings, numbers, and booleans directly. For example, `value="{{.Year}}"` gives `value=""` for a nil `*int` and `value="0"` for a pointer to zero. Conditions and helpers still receive the pointer: with a pointer to `false`, `{{with .Flag}}{{.}}{{end}}` prints `false`.
 - Use `and` and `or` in boolean conditions; use `if` / `else` or a Go helper for fallback values. (`not` works both in conditions and as a `bool` expression.)
 
 ### Helpers
@@ -162,7 +163,7 @@ Pass ordinary strings and byte slices as data; the generator chooses escaping fr
 | A raw path segment, query value, or fragment | `href="/posts/{{.Slug}}"`, `href="/search?q={{.Query}}"`, or `href="/docs#{{.Section}}"`. Pass the unencoded value. |
 | A complete URL | `href="{{.URL}}"`. Build complete `mailto:` and `tel:` URLs in Go. Unsafe schemes render as `#ZgotmplZ`. |
 | An optional attribute | `<option{{if .Selected}} selected{{end}}>` |
-| A high-resolution image URL | `srcset="{{.RetinaURL}} 2x"`. Keep the descriptor static in the template. |
+| A high-resolution image URL | `srcset="{{.RetinaURL}} 2x"`. Keep the descriptor static in the template. An empty or nil URL renders as `#ZgotmplZ`. |
 | Trusted HTML | Use `tpl.HTML`, `tpl.HTMLBytes`, or `html/template.HTML` between tags (never inside attributes or `<textarea>`). These types bypass escaping. |
 | Data for JavaScript | Prepare `tpl.JSON` with `tpl.MarshalJSON` or `tpl.RawJSON` in Go, then render `<script type="application/json">{{.Data}}</script>`. |
 
